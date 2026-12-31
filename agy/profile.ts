@@ -1,4 +1,4 @@
-// Model picker only. Discovery and standalone conversations use plain `agy acp`.
+// Provider sessions use a managed agent. Model discovery uses plain `agy acp`.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Snapshot } from "../policy.ts";

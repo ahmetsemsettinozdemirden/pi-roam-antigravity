@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+- Describe network settings by the supported proxy protocol, clarify tool wait and idle settings,
+  and separate deployment and troubleshooting from the quick start. No runtime behavior changes.
+
 ## [0.6.0]
 
 - Provider only. Removes the standalone Conversation kind, UI, agent tools and runner. Check for saved

@@ -20,14 +20,14 @@ async function shown(as: "owner" | "editor") {
 		return <ProviderSettings {...(props as unknown as Parameters<typeof ProviderSettings>[0])} />;
 	}
 	page.render(<View />);
-	await page.screen.findByLabelText("Local HTTP / Clash mixed port");
+	await page.screen.findByLabelText("Local HTTP proxy port");
 	await page.loaded();
 	return page;
 }
 it("saves a port and budgets; refresh checks discovery with the saved policy", async () => {
 	const page = await shown("owner");
 	const { screen, user } = page;
-	const port = screen.getByLabelText("Local HTTP / Clash mixed port");
+	const port = screen.getByLabelText("Local HTTP proxy port");
 	await user.type(port, "8123");
 	await user.type(screen.getByLabelText("Default token limit"), "262144");
 	await user.type(await screen.findByLabelText("Neon"), "393216");
@@ -41,6 +41,6 @@ it("saves a port and budgets; refresh checks discovery with the saved policy", a
 });
 it("leaves settings read only for a non-owner", async () => {
 	const { screen } = await shown("editor");
-	assert.equal((screen.getByLabelText("Local HTTP / Clash mixed port") as HTMLInputElement).disabled, true);
+	assert.equal((screen.getByLabelText("Local HTTP proxy port") as HTMLInputElement).disabled, true);
 	assert.ok(!screen.queryByRole("button", { name: "Save settings" }));
 });

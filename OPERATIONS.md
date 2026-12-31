@@ -1,0 +1,42 @@
+# Deployment and troubleshooting
+
+## CLI and network
+
+The plugin uses the Antigravity CLI installed on the Pi host. It has been tested with version 1.6.6.
+If `agy` is not on Pi's `PATH`, set `PI_ANTIGRAVITY_COMMAND` to the executable path. Do not include arguments.
+
+Model discovery and new sessions use the same network policy, in this order:
+
+1. **Deployment override:** if `PI_ANTIGRAVITY_PROXY` is set, the saved port is ignored and the field is read-only.
+   Use `inherit` to inherit the environment, or `http://127.0.0.1:PORT` for a local HTTP proxy.
+2. **Saved port:** enter a number from 1 to 65535. The proxy must accept HTTP proxy requests on IPv4 loopback
+   on the Pi host. A SOCKS-only listener, remote host or proxy URL with credentials is not supported here.
+3. **No saved port:** inherit the environment. This does not necessarily mean a direct connection.
+
+An explicit port sets both uppercase and lowercase `HTTP_PROXY` and `HTTPS_PROXY` for the plugin's CLI
+processes only. In both modes, the plugin merges `NO_PROXY` and `no_proxy` and adds `localhost`, `127.0.0.1`
+and `::1` so the local Pi tool connection bypasses the proxy. The plugin does not edit system network settings.
+
+## Upgrading
+
+- Wait for active turns to finish. The plugin retains the `edgardo.antigravity` identity. Do not install it
+  alongside the upstream plugin.
+- Check all workspaces, including archives, for standalone Antigravity conversations and saved conversation
+  records. If any remain, keep the old installation until you have preserved the data you need. The provider
+  does not display, convert or delete those records.
+- On first use without saved settings, the server imports the 0.5 files `~/.config/pi/edgardo.antigravity.json`
+  and `~/.config/pi/edgardo.antigravity.proxy`. Missing files use defaults. If an import fails, no partial
+  policy takes effect. Correct the files and reload, or have a Pi owner explicitly save replacement settings.
+- After a successful import or save, use Pi Settings. The old files remain available for rollback but are no
+  longer read or updated. Reverting to the older plugin does not carry over subsequent settings changes.
+
+## If something looks wrong
+
+| Symptom | What to check |
+| --- | --- |
+| Empty or outdated model list | Check `agy login` on the Pi host and the effective proxy, then refresh. A failed refresh can leave the last successful list visible. |
+| Proxy field is locked | Check the deployment override and the displayed effective value. An invalid override blocks new launches rather than falling back to another network. |
+| Settings are read-only | Open the provider at Pi scope as a Pi owner. Pi's built-in model refresh uses the provider's separate manage permission. |
+| A save conflicts | Reload the saved settings, review the other changes and reapply your edits. |
+| A session still uses the previous proxy | Start a new Pi session. Waiting for an idle process to exit does not change its session's policy. |
+| The CLI cannot verify the managed agent | Check CLI compatibility. The provider will not retry a user prompt with the default agent. |
