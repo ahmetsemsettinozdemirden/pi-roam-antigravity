@@ -61,14 +61,14 @@ keeping the latest answer. A mismatch discards the CLI session before replay.
   results (including IDs and failures), preserves ordered text and images, and omits private thinking,
   signatures and tool diagnostics. It does not call tools to reconstruct their output.
 - During an open turn, the bridge returns each result to its call and attaches any follow-up messages
-  once to the last reply. Antigravity CLI 1.6.7 shortens MCP text above 10 KiB to a preview with a file
-  reference. If a reply would exceed that size or cannot represent the message sequence, the worker
-  replaces the ACP session and replays the full Pi selection with the original launch settings. This is
-  a transport decision, not a limit on Pi history. It can cost a cache miss.
+  once to the last reply. Result size alone never forces a replay. The CLI decides whether to show a
+  preview and reference the full output on disk. If the message sequence cannot be represented by MCP
+  replies, the worker replays Pi's selection with the original launch settings.
 
 A usage count measures a model call, not content equality. To verify a CLI upgrade, compare the selected Pi
 messages with the CLI prompt and tool steps. Use independent markers at the start, middle and end of long
-results and a code present only in an image. Check what the model reads as well as what the CLI records.
+results and a code present only in an image. For a preview, check the referenced file
+against the original result and verify that an authorized tool can retrieve the middle marker.
 
 ## Discovery and failure handling
 

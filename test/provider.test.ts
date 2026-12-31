@@ -15,7 +15,6 @@ import {
 } from "@earendil-works/pi-roam/v1/worker";
 import { modelOf, offeredModels } from "../agy/model.ts";
 import { streamAntigravity } from "../agy/provider.ts";
-import { replies } from "../agy/transcript.ts";
 
 import { DEFAULTS, SNAPSHOT_ENV, snapshot } from "../policy.ts";
 
@@ -445,12 +444,11 @@ it("starts cold with only Pi's effective sections, then sends incremental change
 	assert.match(JSON.stringify(prompts()[1]), /Removed system prompt section/);
 });
 
-it("bypasses CLI truncation of a live multibyte result without rerunning tools or changing policy", async () => {
+it("replays interleaved results and user messages in order without changing launch policy", async () => {
 	const start = user("two tools");
 	const first = await ask([start]);
 	const [a, b] = callsOf(first);
-	const long = `${"字".repeat(1900)}middle-marker${"文".repeat(1900)}`;
-	const history = [start, first, result(a!.id, long), result(b!.id, "other-output"), illustrated];
+	const history = [start, first, result(a!.id, "first-output"), illustrated, result(b!.id, "other-output")];
 	const answer = await ask(history, {
 		env: { [SNAPSHOT_ENV]: JSON.stringify(snapshot({ revision: 2, policy: DEFAULTS }, 9876)) },
 	});
@@ -461,8 +459,7 @@ it("bypasses CLI truncation of a live multibyte result without rerunning tools o
 	);
 	assert.equal(sent("session/new").length, 2);
 	const replay = prompts()[1]!;
-	assert.ok(JSON.stringify(replay).includes(long));
-	assert.match(JSON.stringify(replay), /other-output/);
+	assert.match(JSON.stringify(replay), /first-output.*before-img.*after-img.*other-output/);
 	verifyImage(replay);
 	await ask([...history, answer, user("echo after replay")]);
 	assert.deepEqual(prompts()[2], [{ type: "text", text: "echo after replay" }]);
@@ -477,19 +474,32 @@ it("opens a resumed process with current instructions, without a second copy in 
 	assert.deepEqual(prompts()[1], [{ type: "text", text: "echo resumed" }]);
 });
 
-it("counts the CLI's UTF-8 text and separators per reply, including attached updates but not image data", () => {
-	const message: Message = {
+it("delivers long tool results and follow-ups over MCP without restarting the turn", async () => {
+	const start = user("two tools");
+	const first = await ask([start]);
+	const [a, b] = callsOf(first);
+	const long = `${"字".repeat(24000)}middle-marker${"文".repeat(24000)}`;
+	const output: Message = {
 		role: "toolResult",
-		toolCallId: "a",
 		toolName: "bash",
-		timestamp: 0,
+		toolCallId: a!.id,
 		isError: false,
-		content: [{ type: "text", text: "x".repeat(10236) }, picture, { type: "text", text: "字" }],
+		timestamp: 0,
+		content: [{ type: "text", text: long }, picture, { type: "text", text: "tail-marker" }],
 	};
-	const batch = [message, result("b", "y".repeat(10240))];
-	const waiting = ["a", "b"];
-	assert.deepEqual(replies(batch, waiting)?.get("a")?.content, message.content);
-	assert.equal(replies([...batch, user("extra")], waiting), undefined);
-	assert.equal(replies([message, result("b", "y".repeat(10241))], waiting), undefined);
-	assert.equal(replies([message, user("between"), batch[1]!], waiting), undefined);
+	const history = [start, first, output, result(b!.id, "other-output"), illustrated];
+	const answer = await ask(history);
+	assert.equal(answer.stopReason, "stop", answer.errorMessage);
+	const results = sent("test/result").map((m) => m.result.content);
+	assert.equal(results.length, 2);
+	assert.deepEqual(
+		results.find((blocks) => blocks[0].text === long),
+		output.content,
+	);
+	verifyImage(results.find((blocks) => blocks[0].text === "other-output"));
+	assert.equal(prompts().length, 1);
+	await ask([...history, answer, user("echo next")]);
+	assert.deepEqual(prompts()[1], [{ type: "text", text: "echo next" }]);
+	assert.equal(sent("session/new").length, 1);
+	assert.equal(sent("session/resume").length, 0);
 });

@@ -6,8 +6,8 @@
   Keep tool call IDs, error status and full result text instead of clipping replay by character count.
 - Rebuild from Pi's selected history when the prefix changes, even if the latest answer survives compaction.
   Use current instructions on open without replaying obsolete system updates.
-- Avoid the CLI's abbreviated previews of long tool results by replaying the selected history. This can
-  increase input usage and latency. No new settings or storage changes.
+- Send complete tool results over MCP and leave previews to the CLI, keeping the active turn open
+  regardless of result size. No new settings or storage changes.
 
 ## [0.7.0]
 

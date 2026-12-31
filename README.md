@@ -34,8 +34,8 @@ The CLI's terminal sandbox does not restrict Pi tools. The CLI may also initiali
 
 Pi decides which messages to keep or summarize. When reconnecting or switching models, the provider
 preserves text, images and tool results from that selection. It does not impose a second character limit.
-A large tool result may require sending the selected history again, increasing latency and input usage.
-The CLI and model still have their own limits.
+Antigravity may show the model a preview of a long tool result and save the full output in a local file.
+Reading that file requires an available tool with access to it.
 
 ### Native tools
 

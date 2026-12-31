@@ -2,7 +2,6 @@
 import { createHash } from "node:crypto";
 import {
 	type AssistantMessage,
-	contentText,
 	getInitialSystemMessage,
 	type Message,
 	renderSystemMessageUpdate,
@@ -112,11 +111,7 @@ export function promptFor(messages: readonly Message[], opened: boolean): Block[
 	return prompt.concat(current.length ? current : [text("Continue from where it stopped.")]);
 }
 
-// agy 1.6.7 replaces the middle of long MCP text with a file reference above 10 KiB,
-// even across multiple text blocks. Route the complete turn through ACP instead of trimming it.
-const MCP_TEXT_BYTES = 10 * 1024;
-
-/** An open turn can only receive MCP replies. If they cannot carry the update, replay Pi's history. */
+/** Return complete results to the CLI. Only replay when MCP cannot preserve the message sequence. */
 export function replies(news: readonly Message[], waiting: readonly string[]): Map<string, BridgeResult> | undefined {
 	const results = new Map<string, BridgeResult>();
 	const notes: Block[] = [];
@@ -132,10 +127,6 @@ export function replies(news: readonly Message[], waiting: readonly string[]): M
 	if (notes.length) {
 		const reply = results.get(last)!;
 		reply.content.push(text("<message_from_the_user_or_pi>\n"), ...notes, text("</message_from_the_user_or_pi>"));
-	}
-	for (const { content } of results.values()) {
-		// The CLI joins text blocks with newlines, separately from image attachments.
-		if (Buffer.byteLength(contentText(content)) > MCP_TEXT_BYTES) return undefined;
 	}
 	return results;
 }
