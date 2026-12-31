@@ -22,8 +22,9 @@ import { ANTIGRAVITY_PROVIDER } from "../contract.ts";
 import { SNAPSHOT_ENV } from "../policy.ts";
 import { explained } from "./acp.ts";
 import type { BridgeCall } from "./bridge.ts";
-import { AntigravitySession, type Tokens } from "./session.ts";
-import { instructions, replies, transcript } from "./transcript.ts";
+import { Continuation } from "./continuation.ts";
+import { AntigravitySession, MissingSession, type Tokens } from "./session.ts";
+import { OversizedPrompt, replies, transcript } from "./transcript.ts";
 
 /** How long calls made together may take to come. */
 const TOGETHER_MS = 60;
@@ -92,14 +93,25 @@ async function answer(
 		options?.disableContinuation === true ||
 		(options?.cacheRetention === "none" && tools.length === 0);
 	const initial = getInitialSystemMessage(context.messages);
+	const system = initial === undefined ? "" : getSystemMessageText(initial);
 	const find = (launch = options?.env?.[SNAPSHOT_ENV]) =>
-		single
-			? new AntigravitySession(() => {}, launch)
-			: sessionOf(conversationId, initial === undefined ? "" : getSystemMessageText(initial), launch);
+		single ? new AntigravitySession(() => {}, launch) : sessionOf(conversationId, system, launch);
+	signal?.throwIfAborted();
 	let session = find();
+	const cache = () => (single ? undefined : new Continuation(conversationId, system, session.launchSnapshot));
+	if (!single && !session.running) {
+		// Even a warm session must invalidate the previous on-disk checkpoint before advancing it.
+		try {
+			const pointer = cache()?.take();
+			if (!session.last && pointer) session.restore(pointer);
+		} catch (error) {
+			session.close();
+			throw error;
+		}
+	}
 	const history = transcript(context.messages, session.last, single);
 	let news = history.news;
-	const results = news && session.running ? replies(news, session.waiting) : undefined;
+	const results = news && session.running ? replies(news, session.waiting, session.followUpTag) : undefined;
 	// A changed history starts a new logical session. Replaying an intact turn just to carry
 	// its results is a transport change: keep the launch policy Pi already authorized for it.
 	if ((session.last && !news) || (session.running && !results)) {
@@ -109,7 +121,10 @@ async function answer(
 		news = undefined;
 	}
 	// Stopped while `agy` starts too.
-	const abort = () => session.close();
+	let cancelled: Promise<boolean> | undefined;
+	const abort = () => {
+		cancelled = session.cancel();
+	};
 	try {
 		signal?.throwIfAborted();
 		signal?.addEventListener("abort", abort, { once: true });
@@ -117,12 +132,21 @@ async function answer(
 		if (results) {
 			session.resume(results);
 		} else {
-			await session.start(news ?? history.messages, {
+			const settings = {
 				model: model.id,
 				level: options?.reasoning,
 				tools: tools.map(({ name, description, parameters }) => ({ name, description, parameters })),
-				instructions: instructions(getCurrentSystemPrompt(context.messages)),
-			});
+				system: getCurrentSystemPrompt(context.messages),
+			};
+			try {
+				await session.start(news ?? history.messages, settings);
+			} catch (error) {
+				if (!(error instanceof MissingSession) || signal?.aborted) throw error;
+				const launch = session.launchSnapshot;
+				session.close();
+				session = find(launch);
+				await session.start(history.messages, settings);
+			}
 		}
 		for (;;) {
 			const event = await session.next(signal);
@@ -142,13 +166,21 @@ async function answer(
 				if (single) session.close();
 				else {
 					session.last = history.remember(out.message);
+					if (event.kind === "done" && session.last) cache()?.save({ sessionId: session.id, last: session.last });
 					session.rest();
 				}
 				return out.done(event.kind === "call" ? "toolUse" : event.reason === "max_tokens" ? "length" : "stop");
 			}
 		}
 	} catch (error) {
-		// Its session may hold half a turn Pi doesn't: the next request starts another.
+		// Local preflight rejection did not advance the CLI. Preserve a previously matched pointer.
+		if (error instanceof OversizedPrompt && news && session.last)
+			cache()?.save({ sessionId: session.id, last: session.last });
+		// A confirmed stop with no uncommitted output may resume at Pi's exact input boundary.
+		if (!single && cancelled && (await cancelled)) {
+			const last = history.interrupted();
+			if (last) cache()?.save({ sessionId: session.id, last });
+		}
 		session.close();
 		out.failed(signal?.aborted === true, explained(error));
 	} finally {

@@ -118,6 +118,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 			update({ sessionUpdate: "usage_update", used: 0, size: params.value === "carbon" ? 500_000 : 1_000_000 });
 			return send({ id, result: { configOptions: configOptions() } });
 		case "session/cancel":
+			if (process.env.FAKE_AGY_CANCEL === "ignore") return;
+			if (process.env.FAKE_AGY_CANCEL === "late") say("uncommitted text");
 			if (turn !== undefined) end("cancelled");
 			return;
 		case "session/prompt": {
@@ -133,11 +135,13 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 				say("partial");
 				return end(text.slice("finish:".length));
 			}
-			if (text === "two tools") {
+			if (text === "quiet hang") return;
+			if (text === "two tools" || text === "stop after results") {
 				spent(100, 10, 0);
 				say("Looking.");
 				void Promise.all([pi("mcp_pi_bash", { command: "ls" }), pi("mcp_pi_bash", { command: "pwd" })]).then(
 					(got) => {
+						if (text === "stop after results") return;
 						spent(120, 15, 100);
 						say(got.join("+"));
 						end("end_turn");

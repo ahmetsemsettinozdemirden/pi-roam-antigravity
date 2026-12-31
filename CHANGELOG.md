@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.9.0] — Session Continuity
+
+- Reject oversized ACP prompts before the CLI can silently drop the newest user instruction. Leave model
+  windows and MCP result sizes unchanged.
+- Resume matching CLI conversations across worker restarts and confirmed, clean cancellations. Cache only
+  single-use session pointers and verification metadata, never conversation text or credentials.
+- Mark user follow-ups attached to Pi tool results with a per-session delimiter and tell the model how
+  to distinguish them from ordinary tool output.
+
 ## [0.8.0] — Faithful Context
 
 - Preserve ordered text and images during continuation, replay and follow-ups sent with tool results.

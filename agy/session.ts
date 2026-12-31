@@ -2,12 +2,13 @@
 // turn under way. A turn is Antigravity's whole loop. Pi asks for it in pieces: a piece ends where Antigravity calls
 // Pi's tools (the calls stay open), and Pi's next request, with their results, goes on with the same turn.
 
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Message } from "@earendil-works/pi-roam/v1/worker";
 import { received, type Snapshot } from "../policy.ts";
-import { AcpProcess, asList, asRecord, asText, initialize, type Json } from "./acp.ts";
+import { AcpError, AcpProcess, asList, asRecord, asText, initialize, type Json, NOT_FOUND } from "./acp.ts";
 import {
 	type BridgeCall,
 	type BridgedTool,
@@ -19,7 +20,7 @@ import {
 } from "./bridge.ts";
 import { optionOf } from "./model.ts";
 import { checkCapabilities, checkCommands, installAgent, PROFILE_HELP, providerFlags } from "./profile.ts";
-import { type Checkpoint, promptFor } from "./transcript.ts";
+import { type Checkpoint, instructions, promptFor } from "./transcript.ts";
 
 /** Tokens of one model call, or of all calls of a turn so far. */
 export type Tokens = {
@@ -42,7 +43,7 @@ export type TurnSettings = {
 	readonly model: string;
 	readonly level: string | undefined;
 	readonly tools: readonly BridgedTool[];
-	readonly instructions: string;
+	readonly system: string;
 };
 
 /** How long `agy` stays with nothing asked of it, and with a call open. */
@@ -54,9 +55,14 @@ const NUDGE =
 	"without it. Don't mention this note.";
 const NO_TOKENS: Tokens = { input: 0, output: 0, cached: 0, thought: 0 };
 
+/** Only a missing session at open (before any prompt) permits a cold retry. */
+export class MissingSession extends Error {}
+
 export class AntigravitySession {
 	/** The Pi history through the last answer this instance saw. */
 	last: Checkpoint | undefined;
+	/** A per-open delimiter so ordinary tool output cannot predict Pi's follow-up marker. */
+	readonly followUpTag = `pi_update_${randomUUID()}`;
 	readonly #launch: Snapshot;
 	readonly #folder: string;
 	readonly #closed: () => void;
@@ -70,6 +76,9 @@ export class AntigravitySession {
 	readonly #handed = new Set<string>();
 	#wake: (() => void) | undefined;
 	#running = false;
+	#turnDone: Promise<void> | undefined;
+	#partial = false;
+	#cancelled = false;
 	#refused = false;
 	#counted = NO_TOKENS;
 	#diagnostic = "";
@@ -93,6 +102,15 @@ export class AntigravitySession {
 		return JSON.stringify(this.#launch);
 	}
 
+	get id(): string {
+		return this.#id;
+	}
+
+	restore(pointer: { sessionId: string; last: Checkpoint }): void {
+		this.#id = pointer.sessionId;
+		this.last = pointer.last;
+	}
+
 	/** Whether a turn is under way (maybe waiting for Pi's tools). */
 	get running(): boolean {
 		return this.#running;
@@ -111,18 +129,24 @@ export class AntigravitySession {
 		this.#events = [];
 		this.#counted = NO_TOKENS;
 		this.#refused = false;
-		const opened = await this.#ready(settings);
+		const offered = JSON.stringify(settings.tools);
+		const opening = !this.#agy || offered !== this.#offered;
+		const prompt = promptFor(messages, opening);
+		if (opening) await this.#open(settings, offered);
 		await this.#choose("model", settings.model);
 		if (settings.level !== undefined) await this.#choose("thought_level", settings.level);
 		// Asks before its own tools act: `#allow` answers.
 		await this.#choose("mode", "default");
 		this.#running = true;
-		void this.#turn(promptFor(messages, opened));
+		this.#cancelled = false;
+		this.#partial = false;
+		this.#turnDone = this.#turn(prompt);
 	}
 
 	/** Gives the open calls their results; one without a result fails. */
 	resume(results: ReadonlyMap<string, BridgeResult>): void {
 		clearTimeout(this.#timer);
+		this.#partial = this.#events.some((event) => event.kind === "text" || event.kind === "call");
 		for (const id of this.waiting)
 			this.#bridge?.settle(id, results.get(id) ?? failed("Pi has no result for this call."));
 	}
@@ -159,6 +183,29 @@ export class AntigravitySession {
 		this.#timer.unref();
 	}
 
+	/** Stop the inference, not necessarily the logical conversation. An unacknowledged stop is never resumable. */
+	async cancel(): Promise<boolean> {
+		if (
+			!this.#running ||
+			!this.#turnDone ||
+			this.#launch.nativeTools.length ||
+			this.#partial ||
+			this.#bridge?.pending
+		) {
+			this.close();
+			return false;
+		}
+		this.#agy?.notify("session/cancel", { sessionId: this.#id });
+		const timeout = Promise.withResolvers<void>();
+		const timer = setTimeout(timeout.resolve, 1500);
+		try {
+			await Promise.race([this.#turnDone, timeout.promise]);
+			return this.#cancelled && !this.#partial && !this.#bridge?.pending && !this.#refused;
+		} finally {
+			clearTimeout(timer);
+		}
+	}
+
 	/** Ends it for good. */
 	close(): void {
 		clearTimeout(this.#timer);
@@ -171,9 +218,7 @@ export class AntigravitySession {
 	}
 
 	/** `agy` running with this session open and these tools: started, or resumed when it ended or the tools changed. */
-	async #ready({ tools, instructions }: TurnSettings): Promise<boolean> {
-		const offered = JSON.stringify(tools);
-		if (this.#agy !== undefined && offered === this.#offered) return false;
+	async #open({ tools, system }: TurnSettings, offered: string): Promise<void> {
 		this.#stop();
 		const bridge = new ToolBridge((call) => this.#tell({ kind: "call", call }), this.#launch.waitSeconds * 1000);
 		bridge.tools = tools;
@@ -203,16 +248,33 @@ export class AntigravitySession {
 		const opening = {
 			cwd: this.#folder,
 			mcpServers: tools.length === 0 ? [] : [await bridge.start()],
-			_meta: { antigravity: { systemPrompt: { append: instructions }, eagerMcpServers: [SERVER] } },
+			_meta: {
+				antigravity: {
+					systemPrompt: { append: instructions(system, this.followUpTag) },
+					eagerMcpServers: [SERVER],
+				},
+			},
 		};
-		const opened =
-			this.#id === ""
-				? await agy.request("session/new", opening)
-				: await agy.request("session/resume", { sessionId: this.#id, ...opening });
+		let opened: Json;
+		if (this.#id === "") opened = await agy.request("session/new", opening);
+		else {
+			try {
+				opened = await agy.request("session/resume", { sessionId: this.#id, ...opening });
+			} catch (error) {
+				if (
+					error instanceof AcpError &&
+					(error.code === NOT_FOUND ||
+						(error.code === -32603 && error.message.startsWith(`Failed to read session ${this.#id};`)))
+				)
+					throw new MissingSession();
+				throw error;
+			}
+			if (opened.sessionId !== undefined && opened.sessionId !== this.#id)
+				throw new Error("Antigravity resumed a different session.");
+		}
 		await checkCommands(commands.promise);
 		if (this.#id === "") this.#id = asText(opened.sessionId);
 		this.#options = opened.configOptions;
-		return true;
 	}
 
 	async #choose(category: string, value: string): Promise<void> {
@@ -259,6 +321,7 @@ export class AntigravitySession {
 					continue;
 				}
 				this.#running = false;
+				this.#cancelled = stopReason === "cancelled";
 				return this.#tell({ kind: "done", reason: asText(stopReason) });
 			}
 		} catch (error) {
@@ -325,6 +388,7 @@ export class AntigravitySession {
 	}
 
 	#tell(event: TurnEvent): void {
+		if (event.kind === "text" || event.kind === "call") this.#partial = true;
 		this.#events.push(event);
 		this.#wake?.();
 	}

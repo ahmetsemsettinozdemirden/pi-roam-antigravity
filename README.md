@@ -32,10 +32,15 @@ The CLI's terminal sandbox does not restrict Pi tools. The CLI may also initiali
 
 ### Conversation history
 
-Pi decides which messages to keep or summarize. When reconnecting or switching models, the provider
-preserves text, images and tool results from that selection. It does not impose a second character limit.
-Antigravity may show the model a preview of a long tool result and save the full output in a local file.
-Reading that file requires an available tool with access to it.
+Pi decides which messages to keep or summarize. When possible the provider resumes the CLI session and
+sends only new messages, even after an idle worker exits or a clean stop. Resuming does not restart the
+cancelled task. A local cache holds session identifiers and verification metadata, not a copy of the chat.
+
+If Pi's history has changed, the provider may need to send that history again. The CLI can silently discard
+the end of a large input, including your newest instruction. The provider therefore stops **before sending**
+if a single prompt exceeds its [safe text budget](OPERATIONS.md#conversation-recovery). This is separate
+from the model's context window. It does not cap tool replies: Antigravity may show the model a preview
+of a long result and save the full output in a local file. Reading it requires a tool with access.
 
 ### Native tools
 

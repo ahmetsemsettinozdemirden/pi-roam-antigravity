@@ -43,6 +43,11 @@ export class ToolBridge {
 		this.#holdMs = holdMs;
 	}
 
+	/** Includes completed results the CLI hasn't fetched yet. */
+	get pending(): boolean {
+		return this.#results.size !== 0;
+	}
+
 	/** The calls waiting for a result. */
 	get waiting(): string[] {
 		return [...this.#open.keys()];

@@ -1,7 +1,7 @@
 // Antigravity as a model provider against the scripted `agy acp`: Pi's tools run in the middle of its turn, its own
 // are refused, and each request sends only what its session hasn't seen.
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, it } from "node:test";
@@ -25,14 +25,21 @@ const tools = [
 ];
 
 let folder: string;
+const home = process.env.HOME;
+const cacheDir = () => join(folder, ".cache", "pi", "edgardo.antigravity", "v1");
 beforeEach(() => {
 	folder = mkdtempSync(join(tmpdir(), "antigravity-provider-test-"));
+	process.env.HOME = folder;
 	process.env.PI_ANTIGRAVITY_COMMAND = fileURLToPath(new URL("fake-agy.mjs", import.meta.url));
 	process.env.FAKE_AGY_LOG = join(folder, "log");
 	process.env.PI_ANTIGRAVITY_CONFIG = join(folder, "provider.json");
 });
 afterEach(() => {
 	cleanupSessionResources("c1");
+	if (home === undefined) delete process.env.HOME;
+	else process.env.HOME = home;
+	delete process.env.FAKE_AGY_LOST;
+	delete process.env.FAKE_AGY_CANCEL;
 	for (const name of [
 		"PI_ANTIGRAVITY_COMMAND",
 		"FAKE_AGY_LOG",
@@ -172,6 +179,10 @@ it("runs Pi's tools in the middle of one turn, both calls at once, and takes a m
 	assert.match(textOf(second), /out0/);
 	assert.match(textOf(second), /out1/);
 	assert.match(textOf(second), /hurry/);
+	const system = sent("session/new")[0].params._meta.antigravity.systemPrompt.append;
+	const tag = system.match(/<(pi_update_[0-9a-f-]+)>/)?.[1];
+	assert.ok(tag);
+	assert.ok(textOf(second).includes(`<${tag}>`) && textOf(second).includes(`</${tag}>`));
 	assert.equal(second.usage.totalTokens, 125);
 	assert.equal(sent("session/prompt").length, 1);
 });
@@ -240,7 +251,7 @@ it("refuses Antigravity's own tools and sends it on", async () => {
 	assert.equal(answer.stopReason, "stop");
 });
 
-it("stops at once, and the next request starts afresh", async () => {
+it("discards an interrupted partial answer, and the next request starts afresh", async () => {
 	const stop = new AbortController();
 	const hanging = ask([user("hang")], { signal: stop.signal });
 	setTimeout(() => stop.abort(), 300);
@@ -502,4 +513,121 @@ it("delivers long tool results and follow-ups over MCP without restarting the tu
 	assert.deepEqual(prompts()[1], [{ type: "text", text: "echo next" }]);
 	assert.equal(sent("session/new").length, 1);
 	assert.equal(sent("session/resume").length, 0);
+});
+
+it("recovers an idle worker from a private pointer, without persisting any prompt or output", async () => {
+	const start = user("echo confidential-marker");
+	const first = await ask([start]);
+	cleanupSessionResources("c1");
+	const dir = cacheDir();
+	const files = readdirSync(dir);
+	assert.equal(files.length, 1);
+	const file = join(dir, files[0]!);
+	assert.equal(statSync(dir).mode & 0o777, 0o700);
+	assert.equal(statSync(file).mode & 0o777, 0o600);
+	assert.doesNotMatch(readFileSync(file, "utf8"), /confidential-marker|Be Pi|proxyPort|nativeTools/);
+	const second = await ask([start, first, user("echo next")]);
+	assert.equal(second.stopReason, "stop", second.errorMessage);
+	assert.equal(sent("session/new").length, 1);
+	assert.equal(sent("session/resume").length, 1);
+	assert.deepEqual(prompts()[1], [{ type: "text", text: "echo next" }]);
+	await ask([start, first, user("echo next"), second, user("two tools")]);
+	assert.deepEqual(readdirSync(dir), []);
+});
+
+for (const scenario of ["edited", "policy", "corrupt", "lost"]) {
+	it(`checks worker continuation before sending and replays once: ${scenario}`, async () => {
+		const start = user("echo original");
+		const first = await ask([start]);
+		cleanupSessionResources("c1");
+		if (scenario === "lost") process.env.FAKE_AGY_LOST = "1";
+		if (scenario === "corrupt") writeFileSync(join(cacheDir(), readdirSync(cacheDir())[0]!), "broken");
+		const changed = { [SNAPSHOT_ENV]: JSON.stringify(snapshot({ revision: 2, policy: DEFAULTS }, 8765)) };
+		const answer = await ask([scenario === "edited" ? user("edit") : start, first, user("echo next")], {
+			env: scenario === "policy" ? changed : env,
+		});
+		assert.equal(answer.stopReason, "stop", answer.errorMessage);
+		assert.equal(sent("session/resume").length, scenario === "lost" ? 1 : 0);
+		assert.equal(sent("session/new").length, 2);
+		assert.equal(prompts().length, 2);
+		assert.match(JSON.stringify(prompts()[1]), /<conversation>.*echo next/);
+	});
+}
+
+it("resumes a confirmed cancellation after MCP results with just the new user request", async () => {
+	const start = user("stop after results");
+	const first = await ask([start]);
+	const history = [start, first, ...callsOf(first).map((c) => result(c.id, "large".repeat(50000)))];
+	const stop = new AbortController();
+	const pending = ask(history, { signal: stop.signal });
+	for (let i = 0; i < 100 && sent("test/result").length < 2; i++) await new Promise((r) => setTimeout(r, 10));
+	stop.abort();
+	assert.equal((await pending).stopReason, "aborted");
+	assert.equal(sent("test/result").length, 2);
+	assert.equal(sent("session/cancel").length, 1);
+	const answer = await ask([...history, user("echo 直接回答我")]);
+	assert.equal(answer.stopReason, "stop", answer.errorMessage);
+	assert.equal(sent("session/resume").length, 1);
+	assert.deepEqual(prompts()[1], [{ type: "text", text: "echo 直接回答我" }]);
+});
+
+for (const mode of ["ignore", "late", "native"]) {
+	it(`does not recover an unsafe cancellation: ${mode}`, { timeout: 8000 }, async () => {
+		process.env.FAKE_AGY_CANCEL = mode;
+		const start = user("quiet hang");
+		const stop = new AbortController();
+		const launch =
+			mode !== "native"
+				? env
+				: {
+						[SNAPSHOT_ENV]: JSON.stringify(
+							snapshot({ revision: 2, policy: { ...DEFAULTS, nativeTools: ["read_file"] } }, 8765),
+						),
+					};
+		const pending = ask([start], { signal: stop.signal, env: launch });
+		await waitForPrompt();
+		stop.abort();
+		assert.equal((await pending).stopReason, "aborted");
+		await ask([start, user("echo after")], { env: launch });
+		assert.equal(sent("session/resume").length, 0);
+		assert.equal(sent("session/new").length, 2);
+	});
+}
+
+async function waitForPrompt() {
+	for (let i = 0; i < 300; i++) {
+		if (existsSync(join(folder, "log")) && sent("session/prompt").length > 0) return;
+		await new Promise((r) => setTimeout(r, 10));
+	}
+	assert.fail("Fake ACP peer never got the prompt");
+}
+
+it("never resumes a cancelled input against a replacement prefix", async () => {
+	const stop = new AbortController();
+	const pending = ask([user("quiet hang")], { signal: stop.signal });
+	await waitForPrompt();
+	stop.abort();
+	assert.equal((await pending).stopReason, "aborted");
+	assert.equal(readdirSync(cacheDir()).length, 1);
+	await ask([user("other"), user("echo hello")]);
+	assert.equal(sent("session/resume").length, 0);
+	assert.equal(sent("session/new").length, 2);
+});
+
+it("fails closed on oversized replay or current UTF-8 input, but never limits a matching prefix or MCP replies", async () => {
+	const giant = "字".repeat(65000);
+	const fresh = await ask([user(giant)]);
+	assert.ok(!existsSync(join(folder, "log")));
+	assert.equal(fresh.stopReason, "error");
+	assert.match(fresh.errorMessage ?? "", /CLI text limit/);
+	const first = await ask([user("echo small")]);
+	const oversized = await ask([user("echo small"), first, user(giant)]);
+	assert.equal(oversized.stopReason, "error");
+	const retry = await ask([user("echo small"), first, user("echo ok")]);
+	assert.equal(retry.stopReason, "stop");
+	assert.deepEqual(prompts()[1], [{ type: "text", text: "echo ok" }]);
+	const rejected = await ask([user(giant), first, user("do not lose this instruction")]);
+	assert.equal(rejected.stopReason, "error");
+	assert.match(rejected.errorMessage ?? "", /history replay/);
+	assert.equal(sent("session/prompt").length, 2);
 });

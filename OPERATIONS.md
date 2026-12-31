@@ -36,6 +36,23 @@ These identifiers were checked with CLI 1.6.7. Selecting a tool does not automat
 If a CLI version rejects a tool name, deselect it and start a new session. The provider does not fall back
 to the CLI's default tool set.
 
+## Conversation recovery
+
+Antigravity CLI 1.6.7 was observed dropping text near 192,000 UTF-8 bytes in one ACP prompt. The provider
+allows 190,000 bytes including an allowance for block separators, leaving room for CLI wrapping. This is a
+conservative transport check, not a token estimate. It applies to new input and replay, not the full size
+of a resumed conversation, the image payloads, or MCP tool results. Raising the model window cannot fix it.
+
+If the provider stops before sending, shorten a large message. For a large history, compact it in Pi if
+possible or use another provider to summarize it, then continue with that summary. Do not resend the same
+oversized history. Existing conversations without a checkpoint may need this once after upgrading.
+
+The worker writes private, single-use resume metadata under `~/.cache/pi/edgardo.antigravity/v1/` on the
+machine running Pi. Keep this directory private to the account (0700, files 0600 on Unix). No message text,
+images, credentials or raw settings are stored there. Removing the cache while workers are stopped disables
+recovery of those checkpoints; it does not delete Pi history or the CLI's own sessions. A partial answer,
+unconfirmed stop, pending tool or native tool access prevents recovery from cancellation.
+
 ## Upgrading
 
 - Upgrading from 0.6 preserves the saved settings and starts with an empty native tool list.

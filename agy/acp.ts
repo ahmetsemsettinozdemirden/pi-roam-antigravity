@@ -171,7 +171,7 @@ export class AcpProcess {
 export function initialize(agy: AcpProcess): Promise<Json> {
 	return agy.request("initialize", {
 		protocolVersion: 1,
-		clientInfo: { name: "pi-roam-antigravity", title: "Pi Roam", version: "0.8.0" },
+		clientInfo: { name: "pi-roam-antigravity", title: "Pi Roam", version: "0.9.0" },
 		clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
 	});
 }
