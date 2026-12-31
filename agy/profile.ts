@@ -5,19 +5,25 @@ import type { Snapshot } from "../policy.ts";
 import { asList, asRecord, asText, type Json } from "./acp.ts";
 
 const AGENT = "pi-managed";
-const DEFINITION = `---
+function definition(tools: Snapshot["nativeTools"]) {
+	const guidance =
+		tools.length === 0
+			? "Use only the session's Pi MCP tools."
+			: `You may use these native tools: ${tools.join(", ")}. Use Pi MCP tools for everything else. The native working directory is temporary, not the Pi project. Do not bypass Pi permissions or disclose private information in web queries.`;
+	return `---
 name: ${AGENT}
 description: Antigravity working inside a Pi Roam session.
 mainAgent: true
 subagent: false
 inheritCustomizations: false
 excludeDefaultComponents: true
-tools: []
+tools: ${JSON.stringify(tools)}
 commandExecutionPolicy: off
 ---
-You are Antigravity working inside Pi Roam. Use only the session's Pi MCP tools.
+You are Antigravity working inside Pi Roam. ${guidance}
 Respect the user's instructions and Pi's permissions. If a tool is unavailable, explain what is missing.
 `;
+}
 
 export function providerFlags({ sandbox, disableTelemetry }: Pick<Snapshot, "sandbox" | "disableTelemetry">): string[] {
 	const flags = [`--agent=${AGENT}`];
@@ -26,10 +32,10 @@ export function providerFlags({ sandbox, disableTelemetry }: Pick<Snapshot, "san
 	return flags;
 }
 
-export function installAgent(folder: string): void {
+export function installAgent(folder: string, tools: Snapshot["nativeTools"]): void {
 	const directory = join(folder, ".agents", "agents");
 	mkdirSync(directory, { recursive: true, mode: 0o700 });
-	writeFileSync(join(directory, `${AGENT}.md`), DEFINITION, { flag: "wx", mode: 0o600 });
+	writeFileSync(join(directory, `${AGENT}.md`), definition(tools), { flag: "wx", mode: 0o600 });
 }
 
 export const PROFILE_HELP =

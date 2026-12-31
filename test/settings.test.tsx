@@ -42,5 +42,29 @@ it("saves a port and budgets; refresh checks discovery with the saved policy", a
 it("leaves settings read only for a non-owner", async () => {
 	const { screen } = await shown("editor");
 	assert.equal((screen.getByLabelText("Local HTTP proxy port") as HTMLInputElement).disabled, true);
+	assert.ok(screen.getByRole("switch", { name: /Search the web/ }).matches(":disabled,[aria-disabled=true]"));
 	assert.ok(!screen.queryByRole("button", { name: "Save settings" }));
+});
+
+it("starts with native tools off and saves independent selections", async () => {
+	const { screen, user, calls } = await shown("owner");
+	await screen.findByText(/Latest discovery succeeded/);
+	const toggle = (name: RegExp) => screen.getByRole("switch", { name });
+	const chosen = () => screen.getAllByRole("switch", { checked: true }).length;
+	assert.equal(chosen(), 2); // sandbox and telemetry protection only
+	await user.click(toggle(/Search the web/));
+	await user.click(toggle(/Read files/));
+	await user.click(toggle(/Search the web/));
+	const save = () => screen.getByRole("button", { name: "Save settings" });
+	await user.click(save());
+	await waitFor(() =>
+		assert.equal(
+			(
+				calls.log.find((c) => c.method === "savePolicy")?.args[0] as { policy: { nativeTools: string[] } }
+			)?.policy.nativeTools.join(","),
+			"read_file",
+		),
+	);
+	await waitFor(() => assert.equal(toggle(/Read files/).getAttribute("aria-checked"), "true"));
+	assert.equal(chosen(), 3);
 });

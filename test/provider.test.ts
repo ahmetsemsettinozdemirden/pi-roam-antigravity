@@ -90,12 +90,15 @@ it("uses a private managed agent and preserves it across a tool change until cle
 		{
 			sessionId: "c1",
 			env: {
-				[SNAPSHOT_ENV]: JSON.stringify(snapshot({ revision: 2, policy: { ...DEFAULTS, sandbox: false } }, 9999)),
+				[SNAPSHOT_ENV]: JSON.stringify(
+					snapshot({ revision: 2, policy: { ...DEFAULTS, sandbox: false, nativeTools: ["search_web"] } }, 9999),
+				),
 			},
 		},
 	).result();
 	assert.equal(second.stopReason, "stop", second.errorMessage);
 	assert.equal(sent("session/resume")[0].params.cwd, cwd);
+	assert.equal(readFileSync(agent, "utf8"), definition);
 	assert.deepEqual(
 		sent("initialize").map((m) => m.port),
 		["8765", "8765"],
@@ -114,9 +117,19 @@ it("fails closed without a valid authorize snapshot", async () => {
 		undefined,
 		"{}",
 		"bad",
-		...[{ version: 2 }, { proxyPort: 65536 }, { idleMinutes: 0 }, { waitSeconds: 151 }, { revision: 0 }].map(
-			(change) => JSON.stringify({ ...JSON.parse(env[SNAPSHOT_ENV]), ...change }),
-		),
+		...[
+			{ version: 1 },
+			{ version: 3 },
+			{ nativeTools: undefined },
+			{ nativeTools: ["search_web", "search_web"] },
+			{ nativeTools: ["*"] },
+			{ nativeTools: ["mcp_pi_bash"] },
+			{ nativeTools: ["search_web\ntools: [run_command]"] },
+			{ proxyPort: 65536 },
+			{ idleMinutes: 0 },
+			{ waitSeconds: 151 },
+			{ revision: 0 },
+		].map((change) => JSON.stringify({ ...JSON.parse(env[SNAPSHOT_ENV]), ...change })),
 	]) {
 		const answer = await ask([user("echo hi")], { env: value === undefined ? {} : { [SNAPSHOT_ENV]: value } });
 		assert.equal(answer.stopReason, "error");
@@ -276,4 +289,23 @@ it("lists the models agy offers, each with its window, and no thinking when it h
 	]);
 	assert.equal(modelOf(offered[0]!).name, "Neon");
 	assert.equal(modelOf(offered[0]!).reasoning, false);
+});
+
+it("exposes exactly the selected native tools, not approvals; a new session resets to its own list", async () => {
+	const enabled = {
+		[SNAPSHOT_ENV]: JSON.stringify(
+			snapshot({ revision: 2, policy: { ...DEFAULTS, nativeTools: ["search_web", "write_file"] } }, 0),
+		),
+	};
+	const answer = await ask([user("own tool")], { env: enabled });
+	assert.equal(textOf(answer), "nudged");
+	const definition = (i: number) =>
+		readFileSync(join(sent("session/new")[i].params.cwd, ".agents/agents/pi-managed.md"), "utf8");
+	assert.match(definition(0), /^tools: \["search_web","write_file"\]$/m);
+	assert.match(definition(0), /^commandExecutionPolicy: off$/m);
+	assert.doesNotMatch(definition(0), /Use only the session's Pi MCP tools/);
+	cleanupSessionResources("c1");
+	const fresh = await ask([user("echo ok")]);
+	assert.equal(fresh.stopReason, "stop");
+	assert.match(definition(1), /^tools: \[\]$/m);
 });

@@ -24,10 +24,22 @@ sending a prompt. A successful refresh does not guarantee that a particular mode
 | --- | --- | --- |
 | Network | Leave the port blank to inherit the host environment, or enter a local HTTP proxy port. This only affects Antigravity processes started by the plugin. | Save, refresh the model list and start a new session. |
 | Context | Set a default token limit, or leave it blank for native capacity. A per-model limit replaces the default. Clear it to inherit the default. Pi caps the result at native capacity. | The next time Pi looks up the model. No refresh required. |
+| Native Antigravity tools | Enable only the built-in tools you want. All are off by default. This does not change the tools you configure in Pi. | New provider sessions, including subagents. |
 | Runtime | Adjust the terminal sandbox, telemetry, idle time and how long to wait for tool results. A longer-running tool can continue after the wait interval. | New sessions. Resuming a session keeps its previous settings. |
 
 Context limits guide Pi's use of history. They do not change the model's capacity or interrupt a running turn.
 The CLI's terminal sandbox does not restrict Pi tools. The CLI may also initialize other locally configured MCP servers.
+
+### Native tools
+
+Under **Native Antigravity tools**, a Pi owner can independently select web search, file reading, editing,
+writing, command execution and background task management. Save and start a new session. Leave all switches
+off if you want to use only Pi tools, including any search service already configured in Pi.
+
+**This is a provider-wide choice.** Native operations may run outside Pi's tool approvals and task history.
+The plugin does not automatically approve actions that need additional permission. A tool being visible
+therefore does not guarantee every action will succeed. Turning it off does not revoke an existing session's
+access; end that session if you need to stop it.
 
 See [deployment and troubleshooting](OPERATIONS.md) for managed settings, upgrades and connection problems,
 or [architecture](ARCHITECTURE.md) for how Pi and Antigravity share responsibility.

@@ -17,8 +17,28 @@ An explicit port sets both uppercase and lowercase `HTTP_PROXY` and `HTTPS_PROXY
 processes only. In both modes, the plugin merges `NO_PROXY` and `no_proxy` and adds `localhost`, `127.0.0.1`
 and `::1` so the local Pi tool connection bypasses the proxy. The plugin does not edit system network settings.
 
+## Native tool selection
+
+The managed agent starts in a temporary directory, not the Pi project. Its native tools are separate from
+Pi's tools. This directory is not a security boundary. In particular, a command can have side effects beyond
+what its name suggests. Only enable native tools for a provider whose users and workloads you trust.
+
+| Setting | CLI identifier | Scope |
+| --- | --- | --- |
+| Search the web | `search_web` | Sends queries to the CLI's search service. |
+| Read files | `read_file` | Reads files accessible to the CLI. |
+| Edit files | `edit_file` | Changes existing files. |
+| Write files | `write_file` | Can create, overwrite or append to files. |
+| Run commands | `run_command` | Exposes shell commands without changing the CLI's command approval policy. |
+| Manage background tasks | `manage_task` | Can inspect, signal or stop CLI tasks, not Pi tasks. |
+
+These identifiers were checked with CLI 1.6.7. Selecting a tool does not automatically add related tools.
+If a CLI version rejects a tool name, deselect it and start a new session. The provider does not fall back
+to the CLI's default tool set.
+
 ## Upgrading
 
+- Upgrading from 0.6 preserves the saved settings and starts with an empty native tool list.
 - Wait for active turns to finish. The plugin retains the `edgardo.antigravity` identity. Do not install it
   alongside the upstream plugin.
 - Check all workspaces, including archives, for standalone Antigravity conversations and saved conversation

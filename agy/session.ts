@@ -79,7 +79,7 @@ export class AntigravitySession {
 		this.#folder = mkdtempSync(join(tmpdir(), "pi-antigravity-"));
 		this.#closed = closed;
 		try {
-			installAgent(this.#folder);
+			installAgent(this.#folder, this.#launch.nativeTools);
 		} catch (error) {
 			rmSync(this.#folder, { recursive: true, force: true });
 			throw error;
@@ -260,7 +260,8 @@ export class AntigravitySession {
 		}
 	}
 
-	/** Lets Pi's tools through (Pi decides on each itself) and refuses what Antigravity's own would do. */
+	/** Visibility is not permission to approve a native action. Only Pi calls have a Pi approval path.
+	 * Native tools the CLI runs without asking are controlled by the managed agent definition. */
 	#allow(request: Json): string | undefined {
 		const { name, rawInput } = asRecord(request.toolCall);
 		const input = asRecord(rawInput);

@@ -1,9 +1,12 @@
 # Changelog
 
-## [Unreleased]
+## [0.7.0]
 
+- Pi owners can select native Antigravity tools individually. All are off for new installations and upgrades.
+  The choice applies to new provider sessions. The plugin does not auto-approve native permission requests.
+- Migrate the existing provider policy in place, preserving network, runtime and context settings.
 - Describe network settings by the supported proxy protocol, clarify tool wait and idle settings,
-  and separate deployment and troubleshooting from the quick start. No runtime behavior changes.
+  and separate deployment and troubleshooting from the quick start.
 
 ## [0.6.0]
 

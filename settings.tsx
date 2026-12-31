@@ -9,7 +9,7 @@ import {
 import { useState } from "react";
 import type { AntigravityProvider } from "./contract.ts";
 import { messages } from "./messages.ts";
-import { type Dashboard, type Stored, validPolicy } from "./policy.ts";
+import { type Dashboard, NATIVE_TOOLS, type Stored, validPolicy } from "./policy.ts";
 import styles from "./settings.module.css";
 
 export const READ = ["dashboard"] as const;
@@ -161,6 +161,28 @@ export function SettingsForm({ view, locked, busy, onSave, onProbe }: FormProps)
 						</div>
 					);
 				})}
+			</section>
+			<section className={styles.block}>
+				<strong>{t("nativeTools")}</strong>
+				<small className={styles.muted}>{t("nativeNote")}</small>
+				<RowList>
+					{NATIVE_TOOLS.map((id) => (
+						<SwitchRow
+							key={id}
+							label={t(id)}
+							description={id}
+							disabled={disabled}
+							checked={policy.nativeTools.includes(id)}
+							onChange={(enabled) =>
+								change({
+									nativeTools: NATIVE_TOOLS.filter((tool) =>
+										tool === id ? enabled : policy.nativeTools.includes(tool),
+									),
+								})
+							}
+						/>
+					))}
+				</RowList>
 			</section>
 			<section className={styles.block}>
 				<strong>{t("runtime")}</strong>

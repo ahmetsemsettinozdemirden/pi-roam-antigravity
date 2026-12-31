@@ -13,6 +13,7 @@ flowchart TB
   Pi --> Worker[Provider session]
   Policy -->|Launch snapshot| Worker
   Worker <-->|ACP| Agent[Antigravity CLI]
+  Agent -->|Explicit allowlist only| Native[Native CLI tools]
   Agent <-->|Local MCP bridge| Tools[Pi tools and permissions]
   Policy --> Network[Network policy]
   Network --> Discovery
@@ -38,7 +39,7 @@ values separately, so raising a limit does not require discovery. An override su
 The provider does not change the CLI's own compaction or output limits.
 
 **Launch settings belong to a logical session.** Provider authorization carries a versioned snapshot of
-the revision, effective network choice, sandbox and telemetry flags, idle interval and tool wait interval.
+the revision, effective network choice, native tool allowlist, sandbox and telemetry flags, idle interval and tool wait interval.
 The worker validates it when creating a session. A missing or invalid snapshot prevents launch. The channel
 is trusted inside Pi; the snapshot is neither a credential nor part of the CLI environment.
 
@@ -60,6 +61,12 @@ The worker starts a managed agent in a private temporary directory. It checks re
 the initial command list before sending the user's prompt. These checks detect accidental fallback, not
 malicious software. A loopback MCP bridge forwards calls to Pi, where tool permissions are enforced.
 When the wait interval elapses, the agent can wait again for the same result without starting another call.
+
+The provider gives the managed agent an explicit list of native tool IDs, empty by default. A single catalog
+constrains the UI, storage and launch schema. Both the server and worker reject duplicate or unknown entries.
+The list is distinct from Pi tool grants and is never assembled from arbitrary CLI arguments or user YAML.
+Native calls may execute without an ACP permission request. If the CLI does request additional authorization
+for a native tool, the provider refuses it rather than granting consent on the user's behalf.
 
 ## Development
 

@@ -47,7 +47,7 @@ import { proxyPort } from "./agy/proxy.ts";
 import { ANTIGRAVITY_PROVIDER, AntigravityProvider, type ProviderThing } from "./contract.ts";
 import { messages } from "./messages.ts";
 import { antigravityPlugin } from "./plugin.ts";
-import { Dashboard, DEFAULTS, SNAPSHOT_ENV, Stored, snapshot, validPolicy } from "./policy.ts";
+import { Dashboard, DEFAULTS, migrateSettings, SNAPSHOT_ENV, Stored, snapshot, validPolicy } from "./policy.ts";
 
 const NAME = "Antigravity";
 
@@ -62,7 +62,8 @@ type Read = {
 };
 
 const Settings = antigravityPlugin.thingValue(AntigravityProvider, "policy", {
-	version: 1,
+	version: 2,
+	migrate: migrateSettings,
 	schema: Stored,
 	empty: { revision: 0, policy: DEFAULTS },
 });
@@ -85,7 +86,7 @@ function portOf(settings: Stored): number {
 }
 
 export const AntigravityCatalog = antigravityPlugin.local("catalog", {
-	version: 2,
+	version: 3,
 	params: { thing: str<ProviderThing>() },
 	members: {
 		models: arr(obj({ id: str(), name: str(), contextWindow: int(), levels: arr(str()) })),
