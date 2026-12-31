@@ -5,6 +5,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { Message } from "@earendil-works/pi-roam/v1/worker";
 import { received, type Snapshot } from "../policy.ts";
 import { AcpProcess, asList, asRecord, asText, initialize, type Json } from "./acp.ts";
 import {
@@ -18,6 +19,7 @@ import {
 } from "./bridge.ts";
 import { optionOf } from "./model.ts";
 import { checkCapabilities, checkCommands, installAgent, PROFILE_HELP, providerFlags } from "./profile.ts";
+import { type Checkpoint, promptFor } from "./transcript.ts";
 
 /** Tokens of one model call, or of all calls of a turn so far. */
 export type Tokens = {
@@ -53,8 +55,8 @@ const NUDGE =
 const NO_TOKENS: Tokens = { input: 0, output: 0, cached: 0, thought: 0 };
 
 export class AntigravitySession {
-	/** The answer Antigravity gave last, by its id in Pi's transcript; `""`: none its session remembers. */
-	last = "";
+	/** The Pi history through the last answer this instance saw. */
+	last: Checkpoint | undefined;
 	readonly #launch: Snapshot;
 	readonly #folder: string;
 	readonly #closed: () => void;
@@ -86,6 +88,11 @@ export class AntigravitySession {
 		}
 	}
 
+	/** An ACP replacement for the same logical turn must not pick up new settings. */
+	get launchSnapshot(): string {
+		return JSON.stringify(this.#launch);
+	}
+
 	/** Whether a turn is under way (maybe waiting for Pi's tools). */
 	get running(): boolean {
 		return this.#running;
@@ -96,21 +103,21 @@ export class AntigravitySession {
 		return this.#bridge?.waiting.filter((id) => this.#handed.has(id)) ?? [];
 	}
 
-	/** Starts a turn with `prompt`. */
-	async start(prompt: Json[], settings: TurnSettings): Promise<void> {
+	/** Starts a turn with the selected Pi messages. */
+	async start(messages: readonly Message[], settings: TurnSettings): Promise<void> {
 		clearTimeout(this.#timer);
 		// A call Antigravity stopped waiting for is told in the prompt.
 		this.resume(new Map());
 		this.#events = [];
 		this.#counted = NO_TOKENS;
 		this.#refused = false;
-		await this.#ready(settings);
+		const opened = await this.#ready(settings);
 		await this.#choose("model", settings.model);
 		if (settings.level !== undefined) await this.#choose("thought_level", settings.level);
 		// Asks before its own tools act: `#allow` answers.
 		await this.#choose("mode", "default");
 		this.#running = true;
-		void this.#turn(prompt);
+		void this.#turn(promptFor(messages, opened));
 	}
 
 	/** Gives the open calls their results; one without a result fails. */
@@ -164,9 +171,9 @@ export class AntigravitySession {
 	}
 
 	/** `agy` running with this session open and these tools: started, or resumed when it ended or the tools changed. */
-	async #ready({ tools, instructions }: TurnSettings): Promise<void> {
+	async #ready({ tools, instructions }: TurnSettings): Promise<boolean> {
 		const offered = JSON.stringify(tools);
-		if (this.#agy !== undefined && offered === this.#offered) return;
+		if (this.#agy !== undefined && offered === this.#offered) return false;
 		this.#stop();
 		const bridge = new ToolBridge((call) => this.#tell({ kind: "call", call }), this.#launch.waitSeconds * 1000);
 		bridge.tools = tools;
@@ -205,6 +212,7 @@ export class AntigravitySession {
 		await checkCommands(commands.promise);
 		if (this.#id === "") this.#id = asText(opened.sessionId);
 		this.#options = opened.configOptions;
+		return true;
 	}
 
 	async #choose(category: string, value: string): Promise<void> {

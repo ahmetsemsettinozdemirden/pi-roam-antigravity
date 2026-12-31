@@ -15,6 +15,7 @@ import {
 } from "@earendil-works/pi-roam/v1/worker";
 import { modelOf, offeredModels } from "../agy/model.ts";
 import { streamAntigravity } from "../agy/provider.ts";
+import { replies } from "../agy/transcript.ts";
 
 import { DEFAULTS, SNAPSHOT_ENV, snapshot } from "../policy.ts";
 
@@ -308,4 +309,187 @@ it("exposes exactly the selected native tools, not approvals; a new session rese
 	const fresh = await ask([user("echo ok")]);
 	assert.equal(fresh.stopReason, "stop");
 	assert.match(definition(1), /^tools: \[\]$/m);
+});
+
+// Compare the actual ACP and MCP payloads, not the fake model's recollection.
+const picture = {
+	type: "image" as const,
+	mimeType: "image/png",
+	data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2S8AAAAASUVORK5CYII=",
+};
+const illustrated: Message = {
+	role: "user",
+	timestamp: 0,
+	content: [{ type: "text", text: "before-img" }, picture, { type: "text", text: "after-img" }],
+};
+const update = (value: string | null): Extract<Message, { role: "system" }> => ({
+	role: "system",
+	timestamp: 0,
+	content: "",
+	sections: { skills: value },
+});
+const prompts = () =>
+	sent("session/prompt").map((call) => call.params.prompt as { type: string; text?: string; data?: string }[]);
+function verifyImage(blocks: ReturnType<typeof prompts>[number]) {
+	const at = blocks.findIndex((block) => block.type === "image");
+	assert.equal(blocks.filter((block) => block.type === "image").length, 1);
+	assert.deepEqual(blocks[at], picture);
+	assert.match(blocks[at - 1]?.text ?? "", /before-img/);
+	assert.match(blocks[at + 1]?.text ?? "", /after-img/);
+}
+
+it("keeps the same ordered user image on a warm turn, across a provider switch and after cleanup", async () => {
+	const start = user("echo start");
+	const first = await ask([start]);
+	const a = await ask([start, first, illustrated]);
+	verifyImage(prompts()[1]!);
+	const other = {
+		...a,
+		provider: "external",
+		responseId: "other",
+		content: [{ type: "text", text: "other-answer" }],
+	} as AssistantMessage;
+	const history = [start, first, illustrated, a, illustrated, other, user("echo back")];
+	await ask(history);
+	verifyImage(prompts()[2]!);
+	assert.match(JSON.stringify(prompts()[2]), /other-answer/);
+	assert.equal(sent("session/new").length, 1);
+	cleanupSessionResources("c1");
+	await ask([illustrated, other, user("echo again")]);
+	verifyImage(prompts()[3]!);
+});
+
+it("keeps image-only and mixed follow-ups with parallel MCP results exactly once", async () => {
+	const start = user("two tools");
+	const first = await ask([start]);
+	const done = callsOf(first).map(({ id }) => result(id, "value"));
+	await ask([
+		start,
+		first,
+		...done,
+		illustrated,
+		update("new-skill"),
+		{ role: "user", content: [picture], timestamp: 1 },
+	]);
+	const results = sent("test/result").map((m) => m.result.content);
+	assert.equal(results.length, 2);
+	const withNote = results.filter((blocks) => JSON.stringify(blocks).includes("before-img"));
+	assert.equal(withNote.length, 1);
+	const blocks = withNote[0];
+	assert.equal(blocks.filter((b: { type: string }) => b.type === "image").length, 2);
+	const at = blocks.findIndex((b: { text?: string }) => b.text?.includes("new-skill"));
+	verifyImage(blocks.slice(0, at));
+	assert.deepEqual(
+		blocks.slice(at).filter((b: { type: string }) => b.type === "image"),
+		[picture],
+	);
+	assert.equal(sent("session/prompt").length, 1);
+});
+
+it("replays the complete Pi-selected tool output with images, errors and call IDs, never private fields", async () => {
+	const start = user("two tools");
+	const first = await ask([start]);
+	const [x, y] = callsOf(first);
+	cleanupSessionResources("c1");
+	const long = `${"z".repeat(135000)}tail-marker`;
+	const tool: Message = {
+		role: "toolResult",
+		toolCallId: x!.id,
+		toolName: "bash",
+		isError: true,
+		content: [{ type: "text", text: long }, picture],
+		details: { private: "detail-hidden" },
+		timestamp: 0,
+	};
+	const prior: AssistantMessage = {
+		...first,
+		content: [{ type: "thinking", thinking: "thinking-hidden" }, ...first.content],
+	};
+	const small = { ...model, contextWindow: 65536 };
+	const answer = await streamAntigravity(
+		small,
+		normalizeContext({
+			systemPrompt: "Be Pi.",
+			messages: [start, prior, tool, result(y!.id, "other-marker"), user("continue")],
+			tools,
+		}),
+		{ sessionId: "c1", env },
+	).result();
+	assert.equal(answer.stopReason, "stop");
+	const prompt = prompts()[1]!;
+	assert.deepEqual(
+		prompt.filter((b) => b.type === "image"),
+		[picture],
+	);
+	const content = prompt.map((b) => b.text).join("");
+	assert.ok(content.includes(long) && content.includes("other-marker") && content.includes("failed"));
+	for (const call of [x!, y!]) assert.equal(content.split(call.id).length, 3);
+	assert.ok(!/thinking-hidden|detail-hidden|\[cut\]|Earlier messages left out/.test(content));
+});
+
+it("rebuilds even if an edited prefix or compaction retained the last response ID", async () => {
+	const first = await ask([user("echo original")]);
+	await ask([user("replacement-summary"), first, user("echo next")]);
+	assert.equal(sent("session/new").length, 2);
+	assert.match(JSON.stringify(prompts()[1]), /replacement-summary/);
+});
+
+it("starts cold with only Pi's effective sections, then sends incremental changes once", async () => {
+	const history = [update("stale"), update(null), update("active"), user("echo one")];
+	const first = await ask(history);
+	const opening = sent("session/new")[0].params._meta.antigravity.systemPrompt.append;
+	assert.match(opening, /active/);
+	assert.doesNotMatch(opening, /stale/);
+	assert.doesNotMatch(JSON.stringify(prompts()[0]), /stale|active/);
+	await ask([...history, first, update(null), user("echo two")]);
+	assert.match(JSON.stringify(prompts()[1]), /Removed system prompt section/);
+});
+
+it("bypasses CLI truncation of a live multibyte result without rerunning tools or changing policy", async () => {
+	const start = user("two tools");
+	const first = await ask([start]);
+	const [a, b] = callsOf(first);
+	const long = `${"字".repeat(1900)}middle-marker${"文".repeat(1900)}`;
+	const history = [start, first, result(a!.id, long), result(b!.id, "other-output"), illustrated];
+	const answer = await ask(history, {
+		env: { [SNAPSHOT_ENV]: JSON.stringify(snapshot({ revision: 2, policy: DEFAULTS }, 9876)) },
+	});
+	assert.equal(answer.stopReason, "stop", answer.errorMessage);
+	assert.deepEqual(
+		sent("initialize").map((m) => m.port),
+		["8765", "8765"],
+	);
+	assert.equal(sent("session/new").length, 2);
+	const replay = prompts()[1]!;
+	assert.ok(JSON.stringify(replay).includes(long));
+	assert.match(JSON.stringify(replay), /other-output/);
+	verifyImage(replay);
+	await ask([...history, answer, user("echo after replay")]);
+	assert.deepEqual(prompts()[2], [{ type: "text", text: "echo after replay" }]);
+});
+
+it("opens a resumed process with current instructions, without a second copy in its prompt", async () => {
+	const start = user("echo start");
+	const first = await ask([start]);
+	const change: Message = { ...update("replacement"), toolsRemoved: [{ name: "bash" }] };
+	await ask([start, first, change, user("echo resumed")]);
+	assert.match(sent("session/resume")[0].params._meta.antigravity.systemPrompt.append, /replacement/);
+	assert.deepEqual(prompts()[1], [{ type: "text", text: "echo resumed" }]);
+});
+
+it("counts the CLI's UTF-8 text and separators per reply, including attached updates but not image data", () => {
+	const message: Message = {
+		role: "toolResult",
+		toolCallId: "a",
+		toolName: "bash",
+		timestamp: 0,
+		isError: false,
+		content: [{ type: "text", text: "x".repeat(10236) }, picture, { type: "text", text: "字" }],
+	};
+	const batch = [message, result("b", "y".repeat(10240))];
+	const waiting = ["a", "b"];
+	assert.deepEqual(replies(batch, waiting)?.get("a")?.content, message.content);
+	assert.equal(replies([...batch, user("extra")], waiting), undefined);
+	assert.equal(replies([message, result("b", "y".repeat(10241))], waiting), undefined);
+	assert.equal(replies([message, user("between"), batch[1]!], waiting), undefined);
 });

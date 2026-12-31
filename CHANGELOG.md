@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.8.0] — Faithful Context
+
+- Preserve ordered text and images during continuation, replay and follow-ups sent with tool results.
+  Keep tool call IDs, error status and full result text instead of clipping replay by character count.
+- Rebuild from Pi's selected history when the prefix changes, even if the latest answer survives compaction.
+  Use current instructions on open without replaying obsolete system updates.
+- Avoid the CLI's abbreviated previews of long tool results by replaying the selected history. This can
+  increase input usage and latency. No new settings or storage changes.
+
 ## [0.7.0]
 
 - Pi owners can select native Antigravity tools individually. All are off for new installations and upgrades.

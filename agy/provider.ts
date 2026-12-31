@@ -23,7 +23,7 @@ import { SNAPSHOT_ENV } from "../policy.ts";
 import { explained } from "./acp.ts";
 import type { BridgeCall } from "./bridge.ts";
 import { AntigravitySession, type Tokens } from "./session.ts";
-import { aside, continued, conversation, instructions, resultOf, retold, since } from "./transcript.ts";
+import { instructions, replies, transcript } from "./transcript.ts";
 
 /** How long calls made together may take to come. */
 const TOGETHER_MS = 60;
@@ -92,23 +92,20 @@ async function answer(
 		options?.disableContinuation === true ||
 		(options?.cacheRetention === "none" && tools.length === 0);
 	const initial = getInitialSystemMessage(context.messages);
-	const messages = conversation(context.messages);
-	const results = new Map(
-		messages.flatMap((one) => (one.role === "toolResult" ? [[one.toolCallId, resultOf(one)] as const] : [])),
-	);
-	const launch = options?.env?.[SNAPSHOT_ENV];
-	const find = () =>
+	const find = (launch = options?.env?.[SNAPSHOT_ENV]) =>
 		single
 			? new AntigravitySession(() => {}, launch)
 			: sessionOf(conversationId, initial === undefined ? "" : getSystemMessageText(initial), launch);
 	let session = find();
-	let news = session.last === "" ? undefined : since(messages, session.last);
-	// Retelling alone would append the replacement history to an ACP session that still remembers the old one.
-	const lostAnswer = session.last !== "" && news === undefined;
-	const lostCalls = session.waiting.length > 0 && !session.waiting.some((id) => results.has(id));
-	if (lostAnswer || lostCalls) {
+	const history = transcript(context.messages, session.last, single);
+	let news = history.news;
+	const results = news && session.running ? replies(news, session.waiting) : undefined;
+	// A changed history starts a new logical session. Replaying an intact turn just to carry
+	// its results is a transport change: keep the launch policy Pi already authorized for it.
+	if ((session.last && !news) || (session.running && !results)) {
+		const pinned = news ? session.launchSnapshot : undefined;
 		session.close();
-		session = find();
+		session = find(pinned);
 		news = undefined;
 	}
 	// Stopped while `agy` starts too.
@@ -117,20 +114,10 @@ async function answer(
 		signal?.throwIfAborted();
 		signal?.addEventListener("abort", abort, { once: true });
 		out.start();
-		if (session.running) {
-			// What came with the results goes with the last of them: a prompt now would end the open calls.
-			const note = aside(news ?? []);
-			const last = session.waiting.findLast((id) => results.has(id));
-			if (note !== "" && last !== undefined) {
-				const { content, isError } = results.get(last)!;
-				results.set(last, { content: [...content, { type: "text", text: note }], isError });
-			}
+		if (results) {
 			session.resume(results);
 		} else {
-			// Text runs at about four characters a token; half the window leaves room for the work.
-			const prompt =
-				news === undefined || news.length === 0 ? retold(messages, model.contextWindow * 2) : continued(news);
-			await session.start(prompt, {
+			await session.start(news ?? history.messages, {
 				model: model.id,
 				level: options?.reasoning,
 				tools: tools.map(({ name, description, parameters }) => ({ name, description, parameters })),
@@ -152,9 +139,11 @@ async function answer(
 				}
 				if (event.kind === "call") out.calls([event.call, ...(await session.moreCalls(TOGETHER_MS))]);
 				signal?.throwIfAborted();
-				session.last = out.id;
 				if (single) session.close();
-				else session.rest();
+				else {
+					session.last = history.remember(out.message);
+					session.rest();
+				}
 				return out.done(event.kind === "call" ? "toolUse" : event.reason === "max_tokens" ? "length" : "stop");
 			}
 		}
@@ -206,6 +195,10 @@ class Answer {
 			stopReason: "pending",
 			timestamp: Date.now(),
 		};
+	}
+
+	get message(): AssistantMessage {
+		return this.#message;
 	}
 
 	start(): void {

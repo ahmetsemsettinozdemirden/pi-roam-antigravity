@@ -55,7 +55,10 @@ async function pi(name, args) {
 			params: { name: name.replace("mcp_pi_", ""), arguments: args },
 		}),
 	});
-	return (await response.json()).result.content.map(({ text }) => text).join("|");
+	const result = (await response.json()).result;
+	if (process.env.FAKE_AGY_LOG)
+		appendFileSync(process.env.FAKE_AGY_LOG, `${JSON.stringify({ method: "test/result", result })}\n`);
+	return result.content.map(({ text }) => text).join("|");
 }
 const spent = (inputTokens, outputTokens, cachedReadTokens) =>
 	update({
@@ -119,7 +122,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 			return;
 		case "session/prompt": {
 			turn = id;
-			const text = params.prompt.at(-1).text;
+			const text = params.prompt.at(-1).text ?? "";
 			if (text === "executor error" || text === "quote diagnostic") {
 				if (text === "quote diagnostic") spent(10, 10, 0);
 				say("\n⚠ failed to construct executor:");

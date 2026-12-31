@@ -44,9 +44,31 @@ The worker validates it when creating a session. A missing or invalid snapshot p
 is trusted inside Pi; the snapshot is neither a credential nor part of the CLI environment.
 
 - Reopening the CLI after idle release or a tool change resumes the same logical session with its original snapshot.
-- After worker restart, history divergence or compaction that removes the last answer, a new session starts
+- After worker restart, history divergence or compaction that changes the prefix, a new session starts
   from Pi's current history and current policy. No CLI session ID needs to survive a worker restart.
 - Saving settings does not terminate a running turn or replay an open tool call.
+
+## Conversation continuity
+
+Pi's current model messages are authoritative, not the visible transcript or the contents of an old CLI
+session. The worker retains a response ID, message count and digest of the corresponding prefix, not a
+second message store. A matching ID alone is insufficient: compaction can replace earlier messages while
+keeping the latest answer. A mismatch discards the CLI session before replay.
+
+- New and resumed processes receive the current system prompt at open. An already running process receives
+  only new instruction updates. The worker resolves tool declarations separately from message text.
+- ACP accepts prompt blocks rather than a native role history. Replay labels earlier speakers, calls and
+  results (including IDs and failures), preserves ordered text and images, and omits private thinking,
+  signatures and tool diagnostics. It does not call tools to reconstruct their output.
+- During an open turn, the bridge returns each result to its call and attaches any follow-up messages
+  once to the last reply. Antigravity CLI 1.6.7 shortens MCP text above 10 KiB to a preview with a file
+  reference. If a reply would exceed that size or cannot represent the message sequence, the worker
+  replaces the ACP session and replays the full Pi selection with the original launch settings. This is
+  a transport decision, not a limit on Pi history. It can cost a cache miss.
+
+A usage count measures a model call, not content equality. To verify a CLI upgrade, compare the selected Pi
+messages with the CLI prompt and tool steps. Use independent markers at the start, middle and end of long
+results and a code present only in an image. Check what the model reads as well as what the CLI records.
 
 ## Discovery and failure handling
 

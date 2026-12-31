@@ -1,6 +1,5 @@
-// Pi's transcript as Antigravity gets it. Its session remembers what it saw, so a request sends only what came after
-// its own last answer; a session that starts late gets the conversation so far as text.
-
+// Pi owns the history. Preserve the same ordered text and images in ACP prompts and MCP replies.
+import { createHash } from "node:crypto";
 import {
 	type AssistantMessage,
 	contentText,
@@ -10,13 +9,11 @@ import {
 	type ToolResultMessage,
 	type TranscriptContext,
 } from "@earendil-works/pi-roam/v1/worker";
-import type { Json } from "./acp.ts";
 import { type BridgeResult, SERVER } from "./bridge.ts";
 
 type Messages = TranscriptContext["messages"];
-
-/** The longest tool result in a retold conversation. */
-const RETOLD_RESULT_MAX = 20_000;
+type Block = BridgeResult["content"][number];
+const text = (value: string): Block => ({ type: "text", text: value });
 
 /** What Antigravity is told besides its own prompt: where it works, then Pi's whole system prompt. */
 export function instructions(system: string): string {
@@ -26,111 +23,124 @@ export function instructions(system: string): string {
 	].join("\n\n");
 }
 
-/** The messages after the leading system message. */
-export function conversation(messages: Messages): Message[] {
-	const initial = getInitialSystemMessage(messages);
-	return initial === undefined ? [...messages] : messages.slice(1);
-}
-
-/** The messages that came after answer `responseId`; `undefined`: it isn't there (edited, branched, compacted). */
-export function since(messages: readonly Message[], responseId: string): Message[] | undefined {
-	const at = messages.findLastIndex((one) => one.role === "assistant" && one.responseId === responseId);
-	return at < 0 ? undefined : messages.slice(at + 1);
-}
-
-/** `news` as a prompt in a session that saw everything before it. */
-export function continued(news: readonly Message[]): Json[] {
-	// Another model answered meanwhile: told as what it is.
-	if (news.some(({ role }) => role === "assistant" || role === "toolResult")) return retold(news, Infinity);
-	return blocks(news);
-}
-
-/**
- * `messages` as the first prompt of a session: what the user said last as said, all before it retold as text, the
- * oldest left out past `max` characters.
- */
-export function retold(messages: readonly Message[], max: number): Json[] {
-	const last = messages.findLastIndex(({ role }) => role === "assistant" || role === "toolResult") + 1;
-	const before: string[] = [];
-	let room = max;
-	for (const message of messages.slice(0, last).toReversed()) {
-		const text = told(message);
-		room -= text.length;
-		if (room < 0) {
-			before.unshift("[Earlier messages left out]");
-			break;
-		}
-		if (text !== "") before.unshift(text);
+/** Only model-visible content: no private reasoning, signatures or tool diagnostics. */
+function content(message: Message): Block[] {
+	if (message.role === "system") {
+		const delta = renderSystemMessageUpdate(message);
+		return delta ? [text(`<pi_instructions_update>\n${delta}\n</pi_instructions_update>`)] : [];
 	}
-	const said = blocks(messages.slice(last));
-	if (before.length === 0) return said;
-	const history = `The conversation so far, for you to continue:\n<conversation>\n${before.join("\n\n")}\n</conversation>`;
-	return [
-		{ type: "text", text: history },
-		...(said.length > 0 ? said : [{ type: "text", text: "Continue from where it stopped." }]),
-	];
-}
-
-/** What came with the tool results while the turn was open (the user wrote, Pi's instructions changed), as text. */
-export function aside(news: readonly Message[]): string {
-	return blocks(news.filter(({ role }) => role !== "toolResult"))
-		.map(({ text }) => text)
-		.filter((text) => typeof text === "string")
-		.map((text) => `<message_from_the_user_or_pi>\n${text}\n</message_from_the_user_or_pi>`)
-		.join("\n");
-}
-
-export function resultOf({ content, isError }: ToolResultMessage): BridgeResult {
-	const blocks = content.map((one) =>
-		one.type === "text"
-			? { type: one.type, text: one.text }
-			: { type: one.type, data: one.data, mimeType: one.mimeType },
-	);
-	return { content: blocks.length > 0 ? blocks : [{ type: "text", text: "(no output)" }], isError };
-}
-
-/** User and system messages as ACP's prompt blocks. */
-function blocks(messages: readonly Message[]): Json[] {
-	return messages.flatMap((message): Json[] => {
-		if (message.role === "system") {
-			const text = renderSystemMessageUpdate(message);
-			return text === ""
-				? []
-				: [{ type: "text", text: `<pi_instructions_update>\n${text}\n</pi_instructions_update>` }];
+	if (typeof message.content === "string") return [text(message.content)];
+	return message.content.flatMap((block): Block[] => {
+		switch (block.type) {
+			case "text":
+				return [text(block.text)];
+			case "image":
+				return [{ type: "image", data: block.data, mimeType: block.mimeType }];
+			case "toolCall":
+				return [
+					text(
+						`[Assistant called ${block.name}, id=${block.id}]\n${block.argumentsError ?? JSON.stringify(block.arguments)}`,
+					),
+				];
+			default: // Thinking and opaque provider metadata are not part of replay.
+				return [];
 		}
-		if (message.role !== "user") return [];
-		if (typeof message.content === "string") return [{ type: "text", text: message.content }];
-		return message.content.map((one) =>
-			one.type === "text"
-				? { type: "text", text: one.text }
-				: { type: "image", data: one.data, mimeType: one.mimeType },
-		);
 	});
 }
 
-function told(message: Message): string {
-	switch (message.role) {
-		case "system":
-			return renderSystemMessageUpdate(message);
-		case "user":
-			return `[User]\n${contentText(message.content)}`;
-		case "assistant":
-			return toldAnswer(message);
-		case "toolResult": {
-			const text = contentText(message.content);
-			const cut = text.length > RETOLD_RESULT_MAX ? `${text.slice(0, RETOLD_RESULT_MAX)}\n[cut]` : text;
-			return `[Result of ${message.toolName}${message.isError ? ", failed" : ""}]\n${cut}`;
-		}
+/** A response ID alone can survive a change to the history before it. Keep a digest, not a second transcript. */
+export type Checkpoint = { id: string; size: number; digest: string };
+export function transcript(all: Messages, last: Checkpoint | undefined, single: boolean) {
+	const messages = getInitialSystemMessage(all) ? all.slice(1) : all;
+	const hash = single ? undefined : createHash("sha256");
+	function add(m: Message) {
+		if (!hash) return;
+		const label = m.role === "toolResult" ? [m.role, m.toolCallId, m.toolName, m.isError] : [m.role];
+		hash.update(JSON.stringify(label));
+		for (const block of content(m)) hash.update(JSON.stringify(block));
 	}
+	let news: Message[] | undefined;
+	for (const [index, m] of messages.entries()) {
+		add(m);
+		if (
+			last &&
+			index + 1 === last.size &&
+			m.role === "assistant" &&
+			m.responseId === last.id &&
+			hash?.copy().digest("hex") === last.digest
+		)
+			news = messages.slice(last.size);
+	}
+	return {
+		messages,
+		news,
+		remember(answer: AssistantMessage): Checkpoint | undefined {
+			if (!hash || !answer.responseId) return undefined;
+			add(answer);
+			return { id: answer.responseId, size: messages.length + 1, digest: hash.digest("hex") };
+		},
+	};
 }
 
-function toldAnswer({ content }: AssistantMessage): string {
-	return content
-		.flatMap((block) => {
-			if (block.type === "text") return block.text.trim() === "" ? [] : [`[Assistant]\n${block.text}`];
-			return block.type === "toolCall"
-				? [`[Assistant called ${block.name}]\n${JSON.stringify(block.arguments)}`]
-				: [];
-		})
-		.join("\n\n");
+/** ACP takes prompt blocks, not a role-indexed transcript. Label past turns without flattening media. */
+function history(m: Message): Block[] {
+	const blocks = content(m);
+	if (!blocks.length || m.role === "system") return blocks;
+	const label =
+		m.role === "toolResult"
+			? `Result of ${m.toolName}, id=${m.toolCallId}${m.isError ? ", failed" : ""}`
+			: m.role === "user"
+				? "User"
+				: "Assistant";
+	return [text(`[${label}]\n`), ...blocks, text("\n")];
+}
+
+/** New and resumed processes get the effective prompt at open. Only a live process needs the deltas. */
+export function promptFor(messages: readonly Message[], opened: boolean): Block[] {
+	const input = opened ? messages.filter((m) => m.role !== "system") : messages;
+	const last = input.findLastIndex((m) => m.role === "assistant" || m.role === "toolResult") + 1;
+	const current = input.slice(last).flatMap(content);
+	const prompt = last
+		? [
+				text(
+					"Continue this conversation. Calls shown here are history; do not repeat completed work.\n<conversation>\n",
+				),
+				...input.slice(0, last).flatMap(history),
+				text("</conversation>\n"),
+			]
+		: [];
+	return prompt.concat(current.length ? current : [text("Continue from where it stopped.")]);
+}
+
+// agy 1.6.7 replaces the middle of long MCP text with a file reference above 10 KiB,
+// even across multiple text blocks. Route the complete turn through ACP instead of trimming it.
+const MCP_TEXT_BYTES = 10 * 1024;
+
+/** An open turn can only receive MCP replies. If they cannot carry the update, replay Pi's history. */
+export function replies(news: readonly Message[], waiting: readonly string[]): Map<string, BridgeResult> | undefined {
+	const results = new Map<string, BridgeResult>();
+	const notes: Block[] = [];
+	for (const m of news) {
+		if (m.role === "toolResult") {
+			if (notes.length || !waiting.includes(m.toolCallId) || results.has(m.toolCallId)) return undefined;
+			results.set(m.toolCallId, resultOf(m));
+		} else if (m.role === "assistant") return undefined;
+		else notes.push(...history(m));
+	}
+	const last = waiting.at(-1);
+	if (!last || results.size !== waiting.length) return undefined;
+	if (notes.length) {
+		const reply = results.get(last)!;
+		reply.content.push(text("<message_from_the_user_or_pi>\n"), ...notes, text("</message_from_the_user_or_pi>"));
+	}
+	for (const { content } of results.values()) {
+		// The CLI joins text blocks with newlines, separately from image attachments.
+		if (Buffer.byteLength(contentText(content)) > MCP_TEXT_BYTES) return undefined;
+	}
+	return results;
+}
+
+function resultOf(message: ToolResultMessage): BridgeResult {
+	const blocks = content(message);
+	return { content: blocks.length ? blocks : [text("(no output)")], isError: message.isError };
 }

@@ -30,6 +30,13 @@ sending a prompt. A successful refresh does not guarantee that a particular mode
 Context limits guide Pi's use of history. They do not change the model's capacity or interrupt a running turn.
 The CLI's terminal sandbox does not restrict Pi tools. The CLI may also initialize other locally configured MCP servers.
 
+### Conversation history
+
+Pi decides which messages to keep or summarize. When reconnecting or switching models, the provider
+preserves text, images and tool results from that selection. It does not impose a second character limit.
+A large tool result may require sending the selected history again, increasing latency and input usage.
+The CLI and model still have their own limits.
+
 ### Native tools
 
 Under **Native Antigravity tools**, a Pi owner can independently select web search, file reading, editing,
