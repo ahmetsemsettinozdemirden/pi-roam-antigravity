@@ -6,6 +6,7 @@ import {
 	bool,
 	type Ctx,
 	callerKeyOf,
+	checkValue,
 	constant,
 	contribute,
 	type defineFacet,
@@ -51,13 +52,27 @@ import { Dashboard, DEFAULTS, migrateSettings, SNAPSHOT_ENV, Stored, snapshot, v
 
 const NAME = "Antigravity";
 
-// Runtime data is ephemeral. The catalog stores native windows, never derived limits.
+// Only a fresh discovery can establish availability, names, levels or sign-in. A saved window may
+// fill a missing measurement for that same ID. Never persist policy-derived limits or account data.
+const NativeWindow = obj({
+	id: str({ min: 1, max: 200 }),
+	contextWindow: int({ min: 1, max: Number.MAX_SAFE_INTEGER }),
+});
+const MAX_SAVED = 512;
+const NativeWindows = antigravityPlugin.thingValue(AntigravityProvider, "native-windows", {
+	version: 1,
+	schema: arr(NativeWindow, { max: MAX_SAVED }),
+	empty: [],
+});
+
+// The live catalog starts empty, even on reload.
 type Read = {
 	models: OfferedModel[];
+	signedIn: boolean;
 	refreshedAt: ModelsRefreshedAt;
 	checkedAt: number;
 	agentVersion: string;
-	health: Dashboard["health"];
+	health: Dashboard["health"] | "partial";
 	port: number;
 };
 
@@ -86,9 +101,10 @@ function portOf(settings: Stored): number {
 }
 
 export const AntigravityCatalog = antigravityPlugin.local("catalog", {
-	version: 3,
+	version: 4,
 	params: { thing: str<ProviderThing>() },
 	members: {
+		signedIn: bool(),
 		models: arr(obj({ id: str(), name: str(), contextWindow: int(), levels: arr(str()) })),
 		rows: ModelRows,
 		catalog: ModelCatalog,
@@ -117,8 +133,10 @@ export function serveProvider(
 ): void {
 	host.serve(AntigravityCatalog, ({ thing }, self) => {
 		const kept = Settings.at(self, thing);
+		const windows = NativeWindows.at(self, thing);
 		const read = self.writable<Read>({
 			models: [],
+			signedIn: false,
 			checkedAt: 0,
 			agentVersion: "",
 			refreshedAt: { kind: "none" },
@@ -132,9 +150,11 @@ export function serveProvider(
 				? "network"
 				: raw.health === "migration" && settings.revision > 0
 					? "changed"
-					: raw.health === "ready" && raw.port !== net.effectivePort
+					: (raw.health === "ready" || raw.health === "partial") && raw.port !== net.effectivePort
 						? "changed"
-						: raw.health;
+						: raw.health === "partial"
+							? "failed"
+							: raw.health;
 			return {
 				settings,
 				owner: false,
@@ -152,31 +172,68 @@ export function serveProvider(
 		});
 		let inflight: Promise<void> | undefined;
 		let lastAuto = 0;
-		const refresh = async (signal: AbortSignal | undefined) => {
+		const refresh = async (ctx: Ctx<PiRoamPrincipal>) => {
+			const signal = ctx.abortSignal;
 			const port = portOf(kept.value.value);
-			try {
-				const { models, version } = await offeredModels(port, signal);
+			const checkCurrent = () => {
 				signal?.throwIfAborted();
+				if (port !== portOf(kept.value.value)) throw refusal("notListed", "Network changed. Refresh again.");
+			};
+			try {
+				const { models: fresh, version } = await offeredModels(port, signal);
+				checkCurrent();
+				const previous = new Map(windows.value.value.map((m) => [m.id, m.contextWindow]));
+				const models: OfferedModel[] = [];
+				let complete = true;
+				for (const model of fresh) {
+					if (model.contextWindow > 0) models.push(model);
+					else {
+						complete = false;
+						const contextWindow = previous.get(model.id);
+						if (contextWindow !== undefined) models.push({ ...model, contextWindow });
+					}
+				}
+				// Replace, never append: an ID missing from this enumeration loses its fallback immediately.
+				const next = models
+					.map(({ id, contextWindow }) => ({ id, contextWindow }))
+					.filter((row) => checkValue(NativeWindow, row) === undefined)
+					.slice(0, MAX_SAVED);
+				if (next.length !== previous.size || next.some((m) => previous.get(m.id) !== m.contextWindow)) {
+					await windows.update(() => {
+						checkCurrent();
+						return next;
+					}, ctx);
+					checkCurrent();
+				}
 				const at = epochNow();
 				read.set({
 					models,
+					signedIn: models.length > 0,
 					agentVersion: version,
 					checkedAt: at,
 					refreshedAt: { kind: "refreshed", at },
-					health: "ready",
+					health: !models.length ? "failed" : complete ? "ready" : "partial",
 					port,
 				});
 			} catch (error) {
 				signal?.throwIfAborted();
+				if (port !== portOf(kept.value.value)) {
+					if (read.value.health === "loading") read.set({ ...read.value, health: "changed" });
+					throw refusal("notListed", "Network changed. Refresh again.");
+				}
+				// Keep stale rows on transient failures. Only a real login refusal revokes prior access,
+				// and a later network failure cannot turn it back on.
+				const login = error instanceof AcpError && error.code === AUTH_REQUIRED;
 				read.set({
 					...read.value,
-					health: error instanceof AcpError && error.code === AUTH_REQUIRED ? "login" : "failed",
+					signedIn: read.value.signedIn && !login,
+					health: login ? "login" : "failed",
 					checkedAt: epochNow(),
 				});
 			}
 		};
-		const probe = (signal: AbortSignal | undefined) => {
-			inflight ??= refresh(signal).finally(() => {
+		const probe = (ctx: Ctx<PiRoamPrincipal>) => {
+			inflight ??= refresh(ctx).finally(() => {
 				inflight = undefined;
 			});
 			return inflight;
@@ -192,19 +249,23 @@ export function serveProvider(
 					return;
 				}
 			}
-			await probe(ctx.abortSignal).catch(() => {});
+			await probe(ctx).catch(() => {});
 		});
 		return {
 			models: effective,
+			signedIn: self.derive([read], ([raw]) => raw.signedIn),
 			dashboard,
 			rows: modelRows(
 				self,
 				self.derive([effective], ([models]) => models.map((m) => modelInfo(modelOf(m)))),
 			),
 			catalog: self.derive(
-				[dashboard],
-				([{ health }]): ModelCatalog =>
-					health === "ready" || health === "loading" || health === "changed"
+				[dashboard, read],
+				([{ health }, raw]): ModelCatalog =>
+					health === "ready" ||
+					health === "loading" ||
+					health === "changed" ||
+					(health === "failed" && raw.health === "partial")
 						? { kind: "listed" }
 						: {
 								kind: "failed",
@@ -223,7 +284,8 @@ export function serveProvider(
 				if (automatic && !inflight && Date.now() - lastAuto < 15000)
 					throw refusal("notListed", "Refresh models after agy login.");
 				if (automatic) lastAuto = Date.now();
-				await probe(ctx.abortSignal);
+				await probe(ctx);
+				if (read.value.health === "partial" && automatic) return null;
 				if (read.value.health !== "ready")
 					throw refusal("notListed", read.value.health === "login" ? "Run agy login and refresh." : "");
 				return null;
@@ -232,7 +294,7 @@ export function serveProvider(
 	});
 	thingServer(host, AntigravityProvider, {
 		policy: { restrict: {} },
-		values: [Cache, Settings],
+		values: [Cache, Settings, NativeWindows],
 		implement: ({ thing, self, caller }) => {
 			const offered = self.get(AntigravityCatalog, { thing });
 			const cache = Cache.at(self, thing);
@@ -270,17 +332,17 @@ export function serveProvider(
 					await requireOwner(ctx);
 					return offered.refresh({ automatic: false }, ctx);
 				},
-				info: self.derive([offered.models, offered.catalog], ([models, catalog]) => ({
+				info: self.derive([offered.signedIn, offered.catalog], ([signedIn, catalog]) => ({
 					providerType: ANTIGRAVITY_PROVIDER,
 					providerName: NAME,
 					method: "oauth" as const,
-					status: models.length > 0 ? ("signedIn" as const) : ("signInAgain" as const),
+					status: signedIn ? ("signedIn" as const) : ("signInAgain" as const),
 					catalog,
 				})),
 				models: self.list("models", offered.rows).value,
 				authorize: async (_args, ctx) => {
 					// Signed in since the last look, maybe: this look refuses with why not.
-					if (offered.models.value.length === 0) await offered.refresh({ automatic: true }, ctx);
+					if (!offered.signedIn.value) await offered.refresh({ automatic: true }, ctx);
 					const settings = kept.value.value;
 					return {
 						auth: { apiKey: "external-process" },

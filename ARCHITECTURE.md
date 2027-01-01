@@ -8,7 +8,9 @@ flowchart TB
   UI[Pi Settings] -->|Owner edit + expected revision| Store[Provider settings]
   Store --> Policy[Policy]
   Policy -->|Context limits| Catalog[Effective models]
-  Discovery[Model discovery] -->|Native capabilities| Catalog
+  Discovery[Model discovery] -->|Current model IDs and levels| Catalog
+  Discovery -->|Confirmed sizes| Windows[Native window cache]
+  Windows -->|Same ID only| Catalog
   Catalog -->|Picker and runtime| Pi[Pi session or subagent]
   Pi --> Worker[Provider session]
   Policy -->|Launch snapshot| Worker
@@ -46,7 +48,11 @@ is trusted inside Pi; the snapshot is neither a credential nor part of the CLI e
 
 - Reopening the CLI after idle release or a tool change resumes the same logical session with its original snapshot.
 - A replacement worker can resume an idle conversation only if its current launch snapshot matches the
-  saved fingerprint. A policy mismatch or changed history prefix starts a new session under current policy.
+  saved fingerprint. The settings revision protects concurrent edits; changing only that counter (e.g.
+  saving a new window limit) does not change launch behavior. Checkpoints written since 0.9.2 include
+  the writing revision so the reader can verify the original fingerprint with all current launch fields
+  except that counter. Older checkpoints require an exact match, including revision. Changed launch
+  settings or a changed history prefix start a new session under current policy.
 - Saving settings does not terminate a running turn or replay an open tool call.
 
 ## Conversation continuity
@@ -56,9 +62,18 @@ conversation, initial system prompt, launch snapshot and exact message prefix. T
 IDs, roles, visible content, tool IDs and error status. A matching final response ID alone is insufficient:
 compaction can replace earlier messages while keeping the latest answer.
 
-The worker consumes the on-disk pointer before advancing the CLI, including on a warm turn. A crash or an
-open tool call leaves no reusable checkpoint. A missing CLI session at resume can fall back to replay only
-before a prompt has been submitted. Failed inference is never retried by this mechanism.
+The worker consumes the on-disk pointer even on a warm turn. Recovery depends on what crossed the
+boundary, not on the error string or whether the CLI is still running:
+
+| Boundary | What a later request may reuse |
+| --- | --- |
+| Preparing a prompt | A matched idle checkpoint survives handled startup, selection and size-check failures. A missing or mismatched session ID invalidates it. Only a definite missing session permits immediate replay. |
+| Submitting a prompt | Retire the idle checkpoint **before** submission. A failed or unacknowledged inference cannot restore it. Never automatically retry inference. |
+| Waiting on Pi tools | The tool handoff belongs to that live prompt only. It cannot become a disk checkpoint, even if the CLI exits while Pi works. |
+| Normal completion | Save the new idle position only if no MCP result is waiting for retrieval. An expired MCP wait is not delivery. |
+
+Worker termination between consuming a pointer and saving the next one can still lose the checkpoint.
+A later request uses Pi's actual messages, including any retained user input from a failed attempt.
 
 When Pi aborts an in-flight request, the worker waits up to 1.5 seconds for `cancelled` if no native tools
 are enabled and there is no partial answer or pending tool. Only a clean acknowledgement permits a checkpoint
@@ -74,9 +89,11 @@ with a fresh user input and optional system updates. The old process and bridge 
 - During an open turn, the bridge returns each result to its call and attaches any follow-up messages
   once to the last reply with a session-specific delimiter described in the system instructions. This
   is a formatting convention, not an authorization check. Result size alone never forces a replay.
-  The CLI decides whether to show a
-  preview and reference the full output on disk. If the message sequence cannot be represented by MCP
+  The CLI decides whether to show a preview and reference the full output on disk. If the message sequence cannot be represented by MCP
   replies, the worker replays Pi's selection with the original launch settings.
+- An MCP reply cannot change an in-flight prompt's model or thinking selection. Stop on a switch
+  rather than attributing the old model's work to the new one. Restrict the open bridge to unchanged
+  tool declarations, including queued calls. New declarations take effect at the next prompt.
 
 A usage count measures a model call, not content equality. To verify a CLI upgrade, compare the selected Pi
 messages with the CLI prompt and tool steps. Use independent markers at the start, middle and end of long
@@ -85,10 +102,21 @@ against the original result and verify that an authorized tool can retrieve the 
 
 ## Discovery and failure handling
 
-Discovery asks the CLI for its available models without sending a prompt. The server combines concurrent
-refreshes. If discovery fails, it marks the last successful catalog stale and retains it for the lifetime
-of the in-memory catalog, without a time-based expiry. With no models available, authorization can retry
-with a 15-second cooldown. Invalid settings still block launch. [Operations](OPERATIONS.md) covers recovery.
+Discovery sends no prompt. In CLI 1.6.7 an ACP `usage_update` names a session, not a model. The initial
+window may arrive before or after `session/new` returns. A model switch may not report anything when the
+capacity is unchanged. Silence is not proof that two models have the same capacity.
+
+The reader verifies the returned model and waits for a positive size for that session. After a missed
+notification it never assigns another size from that session. When possible it switches from a different
+confirmed capacity to elicit a fresh measurement. The per-event deadline bounds waiting; the whole probe
+has a separate deadline. No timer supplies a token count.
+
+The server combines concurrent refreshes. A bounded value on the provider Thing keeps native windows,
+not policy limits. Only a current CLI listing can make a cached model available after a reload. Missing
+measurements can reuse confirmed windows by exact ID, never by model order. The dashboard warns about
+incomplete discovery. A confirmed smaller window replaces a larger one; an ID removed from a fresh listing
+loses its cached value. A failed request can leave stale rows in memory. A sign-in failure is not permission
+to launch. [Operations](OPERATIONS.md#model-discovery) covers recovery.
 
 ## Tool boundary
 

@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.9.3] — Prompt and tool handoffs
+
+- Preserve a matched idle checkpoint when preparation fails before prompt submission. Never reuse it
+  after an unconfirmed submission, a missing session or a mismatched resume ID.
+- Stop rather than mark uncollected tool results and follow-ups as delivered. Refuse to continue a
+  tool handoff under a different model or thinking level, and retire withdrawn tool declarations.
+- Localize the plugin listing for both Chinese scripts. Register Simplified Chinese settings as
+  `zh-Hans` rather than `zh` so browser language detection keeps the rest of Pi in the right script.
+
+## [0.9.2] — Resume after context limit changes
+
+- Keep new checkpoints usable across worker restarts after a context-only or unchanged settings save.
+  Still verify all launch settings, the initial system prompt and the exact history prefix.
+- Report the ACP byte count and distinct recovery advice for oversized input and history replay.
+  Existing checkpoints remain readable at the same settings revision; missing ones cannot be recovered.
+
+## [0.9.1] — Model discovery
+
+- Use session-specific window reports instead of a fixed sleep, the previous model's size or a 200K guess.
+  Keep confirmed native sizes across reloads and warn on incomplete discovery. Existing limits are unchanged.
+- Verify model and explicit thinking choices before prompting. Do not treat stale rows after a sign-in
+  failure as a successful login or a probe on the old proxy as a successful check of a new one.
+
 ## [0.9.0] — Session Continuity
 
 - Reject oversized ACP prompts before the CLI can silently drop the newest user instruction. Leave model

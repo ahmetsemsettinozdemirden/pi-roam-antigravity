@@ -21,14 +21,18 @@ import antigravityServer from "../server.ts";
 let folder: string;
 let k: KindServer<typeof AntigravityProvider>;
 const id = () => thingIdFor(k.pi, AntigravityProvider, "antigravity");
-const original = process.env.PI_ANTIGRAVITY_PROXY;
+const original = process.env;
 beforeEach(() => {
 	folder = mkdtempSync(join(tmpdir(), "agy-server-test-"));
-	process.env.FAKE_AGY_LOG = join(folder, "log");
-	process.env.PI_ANTIGRAVITY_CONFIG = join(folder, "config.json");
-	process.env.PI_ANTIGRAVITY_PROXY_FILE = join(folder, "proxy");
-	process.env.PI_ANTIGRAVITY_COMMAND = fileURLToPath(new URL("fake-agy.mjs", import.meta.url));
-	delete process.env.PI_ANTIGRAVITY_PROXY;
+	process.env = {
+		PATH: original.PATH,
+		HOME: folder,
+		TMPDIR: folder,
+		FAKE_AGY_LOG: join(folder, "log"),
+		PI_ANTIGRAVITY_CONFIG: join(folder, "config.json"),
+		PI_ANTIGRAVITY_PROXY_FILE: join(folder, "proxy"),
+		PI_ANTIGRAVITY_COMMAND: fileURLToPath(new URL("fake-agy.mjs", import.meta.url)),
+	};
 });
 async function start(server = antigravityServer) {
 	k = await kindServer(
@@ -38,18 +42,12 @@ async function start(server = antigravityServer) {
 	);
 }
 afterEach(async () => {
-	await k?.close();
-	for (const key of [
-		"PI_ANTIGRAVITY_COMMAND",
-		"PI_ANTIGRAVITY_CONFIG",
-		"PI_ANTIGRAVITY_PROXY_FILE",
-		"FAKE_AGY_SIGNED_OUT",
-		"FAKE_AGY_LOG",
-		"PI_ANTIGRAVITY_PROXY",
-	])
-		delete process.env[key];
-	if (original !== undefined) process.env.PI_ANTIGRAVITY_PROXY = original;
-	rmSync(folder, { recursive: true, force: true });
+	try {
+		await k?.close();
+	} finally {
+		process.env = original;
+		rmSync(folder, { recursive: true, force: true });
+	}
 });
 
 it("imports both files once, guards writes by owner and revision, re-derives both windows and keeps stale rows", async () => {
@@ -114,6 +112,159 @@ it("imports both files once, guards writes by owner and revision, re-derives bot
 		assert.equal(value.revision, 2);
 		assert.equal(value.proxyPort, 8811);
 		assert.deepEqual(value.nativeTools, ["search_web", "read_file"]);
+	});
+});
+
+it("reuses only native windows for freshly offered models and replaces them on shrink or removal", async () => {
+	writeFileSync(join(folder, "config.json"), JSON.stringify({ maxContextWindow: 131072 }));
+	await start();
+	const person = await owner(k, context);
+	await k.holding(person, k.pi, id(), async (ref, ctx) => {
+		const first = await until(ref.dashboard!, (v) => v.health === "ready", within("measured", ctx));
+		assert.deepEqual(
+			first.models.map((m) => m.effective),
+			[131072, 131072],
+		);
+	});
+	process.env.FAKE_AGY_NO_SIZE = "1";
+	process.env.FAKE_AGY_WRONG_LEVEL = "1";
+	await k.reload();
+	await k.holding(person, k.pi, id(), async (ref, ctx) => {
+		const reused = await until(ref.dashboard!, (v) => v.health !== "loading", within("reused windows", ctx));
+		assert.equal(reused.health, "failed", "using prior values isn't a complete refresh");
+		assert.deepEqual(
+			reused.models.map((m) => [m.native, m.effective]),
+			[
+				[1000000, 131072],
+				[500000, 131072],
+			],
+		);
+		assert.equal(reused.settings.revision, 1);
+		const rows = await until(ref.models, (v) => v.rows.length === 2, within("fresh levels", ctx));
+		assert.ok(rows.rows.every((m) => m.thinkingLevels.includes("high")));
+		await ref.savePolicy!({ revision: 1, policy: DEFAULTS }, ctx);
+		const uncapped = await until(ref.dashboard!, (v) => v.settings.revision === 2, within("uncapped", ctx));
+		assert.deepEqual(
+			uncapped.models.map((m) => m.effective),
+			[1000000, 500000],
+		);
+		const session = ids.session("cached");
+		await k.holding({ kind: "worker", session }, await k.workspace(session), id(), async (worker, call) => {
+			assert.equal(worker.info.value.status, "signedIn");
+			const auth = await worker.authorize!({}, call);
+			assert.equal(received(auth.env?.[SNAPSHOT_ENV]).revision, 2);
+		});
+		delete process.env.FAKE_AGY_NO_SIZE;
+		delete process.env.FAKE_AGY_WRONG_LEVEL;
+		process.env.FAKE_AGY_SMALL = "1";
+		process.env.FAKE_AGY_ONLY_NEON = "1";
+		await ref.probe!({}, ctx);
+		const smaller = await until(ref.dashboard!, (v) => v.health === "ready", within("smaller", ctx));
+		assert.deepEqual(
+			smaller.models.map((m) => [m.id, m.native]),
+			[["neon", 100000]],
+		);
+	});
+	delete process.env.FAKE_AGY_ONLY_NEON;
+	process.env.FAKE_AGY_NO_SIZE = "1";
+	await k.reload();
+	await k.holding(person, k.pi, id(), async (ref, ctx) => {
+		const partial = await until(ref.dashboard!, (v) => v.health !== "loading", within("retired window", ctx));
+		assert.equal(partial.health, "failed");
+		assert.deepEqual(
+			partial.models.map((m) => [m.id, m.native]),
+			[["neon", 100000]],
+		);
+		assert.equal(partial.settings.revision, 2);
+		assert.equal(ref.info.value.catalog.kind, "listed");
+		assert.equal(ref.models.value.rows.length, 1);
+		assert.equal(ref.models.value.rows[0]?.reasoning, false);
+	});
+});
+
+it("never publishes a guess or authorizes a stored catalog after sign-out", async () => {
+	process.env.FAKE_AGY_NO_SIZE = "1";
+	await start();
+	const person = await owner(k, context);
+	const session = ids.session("signed-out");
+	const workspace = await k.workspace(session);
+	const noAuth = () =>
+		k.holding({ kind: "worker", session }, workspace, id(), async (ref, ctx) => {
+			assert.equal(ref.info.value.status, "signInAgain");
+			assert.equal(ref.info.value.catalog.kind, "failed");
+			await assert.rejects(ref.authorize!({}, ctx), /notListed/);
+		});
+	await k.holding(person, k.pi, id(), async (ref, ctx) => {
+		const empty = await until(ref.dashboard!, (v) => v.health !== "loading", within("no sizes", ctx));
+		assert.equal(empty.health, "failed");
+		assert.deepEqual(empty.models, []);
+		assert.deepEqual(ref.models.value.rows, []);
+		delete process.env.FAKE_AGY_NO_SIZE;
+		await ref.probe!({}, ctx);
+		await until(ref.dashboard!, (v) => v.health === "ready", within("measured again", ctx));
+		process.env.FAKE_AGY_SIGNED_OUT = "1";
+		await assert.rejects(ref.probe!({}, ctx));
+		const stale = await until(ref.dashboard!, (v) => v.health === "login", within("signed out", ctx));
+		assert.equal(stale.models.length, 2);
+		await noAuth();
+		delete process.env.FAKE_AGY_SIGNED_OUT;
+		process.env.FAKE_AGY_NO_MODEL = "1";
+		await assert.rejects(ref.probe!({}, ctx));
+		await until(ref.dashboard!, (v) => v.health === "failed", within("still no confirmed login", ctx));
+		await noAuth();
+		delete process.env.FAKE_AGY_NO_MODEL;
+		process.env.FAKE_AGY_SIGNED_OUT = "1";
+	});
+	await k.reload();
+	await k.holding(person, k.pi, id(), async (ref, ctx) => {
+		const cold = await until(ref.dashboard!, (v) => v.health === "login", within("still signed out", ctx));
+		assert.deepEqual(cold.models, []);
+		assert.deepEqual(ref.models.value.rows, []);
+		await noAuth();
+		delete process.env.FAKE_AGY_SIGNED_OUT;
+		await ref.probe!({}, ctx);
+		await until(ref.info, (v) => v.status === "signedIn", within("login restored", ctx));
+	});
+});
+
+it("keeps active sessions authorized without probing again on transient discovery failure", async () => {
+	await start();
+	await k.holding(await owner(k, context), k.pi, id(), async (ref, ctx) => {
+		const initial = await until(ref.dashboard!, (v) => v.health === "ready", within("confirmed login", ctx));
+		process.env.FAKE_AGY_NO_MODEL = "1";
+		await assert.rejects(ref.probe!({}, ctx));
+		const failed = await until(ref.dashboard!, (v) => v.health === "failed", within("failed discovery", ctx));
+		assert.deepEqual(failed.models, initial.models);
+		const session = ids.session("active");
+		const log = () => readFileSync(join(folder, "log"), "utf8");
+		const before = log();
+		await k.holding({ kind: "worker", session }, await k.workspace(session), id(), async (worker, call) => {
+			assert.equal(worker.info.value.status, "signedIn");
+			assert.equal(worker.info.value.catalog.kind, "failed");
+			const auth = await worker.authorize!({}, call);
+			assert.equal(received(auth.env?.[SNAPSHOT_ENV]).revision, initial.settings.revision);
+		});
+		assert.equal(log(), before);
+	});
+});
+
+it("rejects a shared probe from a superseded port and discards its measurements", async () => {
+	await start();
+	await k.holding(await owner(k, context), k.pi, id(), async (ref, ctx) => {
+		const before = await until(ref.dashboard!, (v) => v.health === "ready", within("before port change", ctx));
+		process.env.FAKE_AGY_SMALL = "1";
+		process.env.FAKE_AGY_INITIAL_DELAY_MS = "400";
+		const pending = assert.rejects(ref.probe!({}, ctx), /Network changed/);
+		await ref.savePolicy!({ revision: 1, policy: { ...DEFAULTS, proxyPort: 8811 } }, ctx);
+		const changed = await until(ref.dashboard!, (v) => v.health === "changed", within("new port", ctx));
+		assert.equal(changed.effectivePort, 8811);
+		await Promise.all([pending, assert.rejects(ref.probe!({}, ctx), /Network changed/)]);
+		assert.deepEqual(ref.dashboard!.value.models, before.models);
+		delete process.env.FAKE_AGY_INITIAL_DELAY_MS;
+		process.env.FAKE_AGY_NO_SIZE = "1";
+		await assert.rejects(ref.probe!({}, ctx));
+		const fallback = await until(ref.dashboard!, (v) => v.health === "failed", within("fallback at new port", ctx));
+		assert.deepEqual(fallback.models, before.models);
 	});
 });
 

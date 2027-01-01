@@ -16,8 +16,8 @@ export type OfferedModel = {
 	readonly levels: string[];
 };
 
-/** The context window of a model whose session tells none. */
-const CONTEXT_WINDOW = 200_000;
+// A deadline bounds a missing event. Elapsed time never confirms a window.
+const WINDOW_MS = 1200;
 /** `agy` tells no output limit: what every model it offers takes. */
 const MAX_TOKENS = 64_000;
 /** Pi's thinking levels. */
@@ -33,7 +33,7 @@ export function optionOf(options: unknown, category: string) {
 	return { id: asText(found.id), value: asText(found.currentValue), values };
 }
 
-/** The account's models: a session with no prompt, each model chosen once for its window and thinking levels. */
+/** The account's models: no prompts, no inference. A zero window means unconfirmed, never a usable capacity. */
 export async function offeredModels(proxyPort: number, signal?: AbortSignal) {
 	const cwd = await mkdtemp(join(tmpdir(), "pi-antigravity-models-"));
 	try {
@@ -43,41 +43,142 @@ export async function offeredModels(proxyPort: number, signal?: AbortSignal) {
 	}
 }
 
+// usage_update names a session, not a model. Buffer events that beat the RPC reply and
+// never measure in a session again once a notification could still be outstanding.
+class Windows {
+	readonly #early = new Map<string, number>();
+	#waiting: { id: string; resolve: (size: number) => void } | undefined;
+
+	update(update: Json, id: string) {
+		const size = update.size;
+		if (
+			!id ||
+			update.sessionUpdate !== "usage_update" ||
+			typeof size !== "number" ||
+			!Number.isSafeInteger(size) ||
+			size <= 0
+		)
+			return;
+		if (this.#waiting?.id === id) this.#waiting.resolve(size);
+		else this.#early.set(id, size);
+	}
+
+	async read(id: string, signal: AbortSignal) {
+		signal.throwIfAborted();
+		const early = this.#early.get(id);
+		this.#early.clear();
+		if (early) return early;
+		const { promise, resolve } = Promise.withResolvers<number>();
+		this.#waiting = { id, resolve };
+		const timeout = setTimeout(resolve, WINDOW_MS, 0);
+		const cancel = () => resolve(0);
+		signal.addEventListener("abort", cancel, { once: true });
+		try {
+			const size = await promise;
+			signal.throwIfAborted();
+			return size;
+		} finally {
+			clearTimeout(timeout);
+			signal.removeEventListener("abort", cancel);
+			this.#waiting = undefined;
+		}
+	}
+}
+
 async function discover(cwd: string, proxyPort: number, signal?: AbortSignal) {
-	let window = 0;
+	const windows = new Windows();
+	const end = new AbortController();
+	const stopped = signal ? AbortSignal.any([signal, end.signal]) : end.signal;
+	stopped.throwIfAborted();
 	const agy = new AcpProcess(
 		cwd,
 		{
-			update: (update) => {
-				if (update.sessionUpdate === "usage_update" && typeof update.size === "number") window = update.size;
-			},
+			update: (update, id) => windows.update(update, id),
 			permission: async () => undefined,
-			exited: () => {},
+			exited: (reason) => end.abort(new Error(reason)),
 		},
 		[],
 		proxyPort,
 	);
 	const stop = () => agy.close();
-	signal?.addEventListener("abort", stop, { once: true });
-	const timeout = setTimeout(stop, 60_000);
+	stopped.addEventListener("abort", stop, { once: true });
+	const timeout = setTimeout(() => end.abort(new Error("Antigravity model discovery timed out.")), 60_000);
 	try {
 		const { agentInfo } = await initialize(agy);
 		const version = asText(asRecord(agentInfo).version);
-		const { sessionId, configOptions } = await agy.request("session/new", { cwd, mcpServers: [] });
-		const model = optionOf(configOptions, "model");
-		const offered: OfferedModel[] = [];
-		for (const { value, name } of model?.values ?? []) {
-			const chosen: Json = await agy.request("session/set_config_option", { sessionId, configId: model?.id, value });
-			// The window is told after the answer, and only when it changed.
-			await new Promise((resolve) => setTimeout(resolve, 50));
-			const levels = optionOf(chosen.configOptions, "thought_level")?.values.map((one) => one.value) ?? [];
-			offered.push({ id: value, name, contextWindow: window || CONTEXT_WINDOW, levels });
+		const sessions = new Set<string>();
+		const open = async () => {
+			const { sessionId, configOptions } = await agy.request("session/new", { cwd, mcpServers: [] });
+			const model = optionOf(configOptions, "model");
+			if (
+				typeof sessionId !== "string" ||
+				!sessionId ||
+				sessions.has(sessionId) ||
+				!model?.id ||
+				!model.value ||
+				!model.values.some((v) => v.value === model.value)
+			)
+				throw new Error("Missing Antigravity model selection.");
+			sessions.add(sessionId);
+			return { sessionId, model, configOptions, size: await windows.read(sessionId, stopped) };
+		};
+		let current = await open();
+		const { value: initial, values } = current.model;
+		const measured = new Map<string, OfferedModel>();
+		const record = (id: string, name: string, options: unknown, size: number) => {
+			const levels = optionOf(options, "thought_level")?.values.map((one) => one.value) ?? [];
+			measured.set(id, { id, name, contextWindow: size, levels });
+		};
+		const choose = async (value: string) => {
+			const { sessionId, model } = current;
+			const { configOptions } = await agy.request("session/set_config_option", {
+				sessionId,
+				configId: model.id,
+				value,
+			});
+			if (optionOf(configOptions, "model")?.value !== value)
+				throw new Error("Antigravity did not confirm the selected model.");
+			current.size = current.size ? await windows.read(sessionId, stopped) : 0;
+			return configOptions;
+		};
+		if (new Set(values.map((v) => v.value)).size !== values.length || values.some((v) => !v.value))
+			throw new Error("Invalid Antigravity model catalog.");
+		const first = values.find((v) => v.value === initial)!;
+		const others = values.filter((v) => v.value !== initial);
+		const baseline = current.size;
+		record(initial, first.name, current.configOptions, baseline);
+		// The CLI suppresses equal-size updates. Look for a second reference at the far end
+		// of the list, then switch away from the default capacity before each measurement.
+		// This only affects probe order: a window still needs its own positive report.
+		let alternate: string | undefined;
+		const missed = new Map<string, number>();
+		for (const { value, name } of others.reverse()) {
+			if (!current.size && baseline) current = await open();
+			if (alternate && current.size === baseline) await choose(alternate);
+			const from = current.size;
+			const options = await choose(value);
+			record(value, name, options, current.size);
+			if (!current.size && from) missed.set(value, from);
+			if (current.size && current.size !== baseline) alternate ??= value;
 		}
-		if (!offered.length) throw new Error("Empty model catalog.");
-		return { models: offered, version: /^\d+\.\d+\.\d+$/.test(version) ? version : "" };
+		// A silent switch may be a capacity match OR a missed update. Retry just once from
+		// a different confirmed window, never letting the old session answer for this one.
+		for (const [id, from] of missed) {
+			if (!alternate) break;
+			if (!current.size || current.size === from) current = await open();
+			if (current.size === from) await choose(alternate);
+			if (!current.size || current.size === from) continue;
+			const options = await choose(id);
+			record(id, measured.get(id)!.name, options, current.size);
+		}
+		stopped.throwIfAborted();
+		return {
+			models: values.map((v) => measured.get(v.value)!),
+			version: /^\d+\.\d+\.\d+$/.test(version) ? version : "",
+		};
 	} finally {
 		clearTimeout(timeout);
-		signal?.removeEventListener("abort", stop);
+		stopped.removeEventListener("abort", stop);
 		agy.close();
 	}
 }

@@ -1,7 +1,8 @@
 // Antigravity as a model provider against the scripted `agy acp`: Pi's tools run in the middle of its turn, its own
 // are refused, and each request sends only what its session hasn't seen.
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, it } from "node:test";
@@ -16,7 +17,7 @@ import {
 import { modelOf, offeredModels } from "../agy/model.ts";
 import { streamAntigravity } from "../agy/provider.ts";
 
-import { DEFAULTS, SNAPSHOT_ENV, snapshot } from "../policy.ts";
+import { DEFAULTS, type Policy, SNAPSHOT_ENV, snapshot } from "../policy.ts";
 
 const env = { [SNAPSHOT_ENV]: JSON.stringify(snapshot({ revision: 1, policy: DEFAULTS }, 8765)) };
 const model = modelOf({ id: "neon", name: "Neon", contextWindow: 1_000_000, levels: ["low", "high"] });
@@ -26,7 +27,7 @@ const tools = [
 
 let folder: string;
 const home = process.env.HOME;
-const cacheDir = () => join(folder, ".cache", "pi", "edgardo.antigravity", "v1");
+const cacheDir = (base = folder) => join(base, ".cache", "pi", "edgardo.antigravity", "v1");
 beforeEach(() => {
 	folder = mkdtempSync(join(tmpdir(), "antigravity-provider-test-"));
 	process.env.HOME = folder;
@@ -47,6 +48,8 @@ afterEach(() => {
 		"PI_ANTIGRAVITY_CONFIG",
 		"FAKE_AGY_OLD",
 		"FAKE_AGY_FALLBACK",
+		"FAKE_AGY_WRONG",
+		"FAKE_AGY_WRONG_LEVEL",
 	])
 		delete process.env[name];
 	rmSync(folder, { recursive: true, force: true });
@@ -535,16 +538,233 @@ it("recovers an idle worker from a private pointer, without persisting any promp
 	assert.deepEqual(readdirSync(dir), []);
 });
 
-for (const scenario of ["edited", "policy", "corrupt", "lost"]) {
+async function budgetedTurn(messages: Message[], content: string, maxContextWindow: number, revision: number) {
+	messages.push(user(content));
+	const launch = snapshot({ revision, policy: { ...DEFAULTS, maxContextWindow } }, 8765);
+	const answer = await streamAntigravity(
+		{ ...model, contextWindow: maxContextWindow },
+		normalizeContext({ systemPrompt: "Be Pi.", messages, tools }),
+		{ sessionId: "c1", env: { [SNAPSHOT_ENV]: JSON.stringify(launch) } },
+	).result();
+	assert.equal(answer.stopReason, "stop", answer.errorMessage);
+	messages.push(answer);
+}
+
+// Each request fits, but replaying all 210,000 bytes would hit the CLI input guard.
+async function longHistory() {
+	const messages: Message[] = [];
+	for (const letter of "ABC") await budgetedTurn(messages, letter.repeat(70_000), 262144, 1);
+	assert.deepEqual(
+		prompts().map((blocks) => blocks.map((b) => b.text?.length)),
+		[[70_000], [70_000], [70_000]],
+	);
+	assert.equal(readdirSync(cacheDir()).length, 1);
+	return messages;
+}
+
+for (const [label, cold, budget, revision] of [
+	["unchanged launch", true, 262144, 1],
+	["warm budget edit", false, 362144, 2],
+	["budget edit after cleanup", true, 362144, 2],
+	["no-op save after cleanup", true, 262144, 2],
+] as const) {
+	it(`keeps long history incremental: ${label}`, async () => {
+		const messages = await longHistory();
+		if (cold) cleanupSessionResources("c1");
+		await budgetedTurn(messages, "next?", budget, revision);
+		assert.equal(sent("session/new").length, 1);
+		assert.equal(sent("session/resume").length, cold ? 1 : 0);
+		assert.deepEqual(prompts().slice(3), [[{ type: "text", text: "next?" }]]);
+	});
+}
+
+for (const scenario of ["warm model", "cold model", "changed tools", "thinking level", "startup"]) {
+	it(`preserves the idle checkpoint before prompt submission: ${scenario}`, async () => {
+		const level = scenario === "thinking level";
+		const startup = scenario === "startup";
+		if (!startup) process.env[level ? "FAKE_AGY_WRONG_LEVEL" : "FAKE_AGY_WRONG"] = "1";
+		const messages = await longHistory();
+		if (scenario === "cold model" || startup) cleanupSessionResources("c1");
+		const command = process.env.PI_ANTIGRAVITY_COMMAND!;
+		if (startup) process.env.PI_ANTIGRAVITY_COMMAND = join(folder, "missing-agy");
+		messages.push(user("pending"));
+		const failed = await streamAntigravity(
+			level || startup ? model : { ...model, id: "carbon" },
+			normalizeContext({ systemPrompt: "Be Pi.", messages, tools: scenario === "changed tools" ? [] : tools }),
+			{ sessionId: "c1", env, ...(level ? { reasoning: "high" } : {}) },
+		).result();
+		process.env.PI_ANTIGRAVITY_COMMAND = command;
+		assert.equal(failed.stopReason, "error");
+		assert.match(
+			failed.errorMessage ?? "",
+			startup ? /isn't installed/ : level ? /confirm.*thinking level/ : /confirm.*model/,
+		);
+		assert.equal(prompts().length, 3);
+		const resumes = scenario === "cold model" || scenario === "changed tools" ? 1 : 0;
+		assert.equal(sent("session/resume").length, resumes);
+		// Pi keeps the unsent user request, not the error assistant. Retry it alone or with a follow-up.
+		cleanupSessionResources("c1");
+		const pending = [{ type: "text", text: "pending" }];
+		if (scenario !== "cold model") {
+			messages.push(user("next?"));
+			pending.push({ type: "text", text: "next?" });
+		}
+		const next = await ask(messages);
+		assert.equal(next.stopReason, "stop", next.errorMessage);
+		assert.equal(sent("session/new").length, 1);
+		assert.equal(sent("session/resume").length, resumes + 1);
+		assert.equal(sent("session/resume")[resumes].params.sessionId, "s1");
+		assert.deepEqual(
+			sent("session/set_config_option").map(({ params }) => params.value),
+			startup ? [] : [level ? "high" : "carbon"],
+		);
+		assert.deepEqual(prompts().slice(3), [pending]);
+	});
+}
+
+for (const scenario of ["crash", "lost", "wrong-id"]) {
+	it(`never restores an unsafe checkpoint: ${scenario}`, async () => {
+		const messages = await longHistory();
+		cleanupSessionResources("c1");
+		const submitted = scenario === "crash";
+		if (!submitted) process.env.FAKE_AGY_LOST = scenario === "lost" ? "1" : "wrong-id";
+		messages.push(user(submitted ? "crash" : "pending"));
+		const failed = await ask(messages);
+		delete process.env.FAKE_AGY_LOST;
+		assert.equal(failed.stopReason, "error");
+		assert.match(
+			failed.errorMessage ?? "",
+			submitted ? /CLI ended/ : scenario === "lost" ? /history replay/ : /different session/,
+		);
+		assert.deepEqual(readdirSync(cacheDir()), []);
+		const next = await ask([...messages, user("next?")]);
+		assert.equal(next.stopReason, "error");
+		assert.match(next.errorMessage ?? "", /history replay/);
+		assert.equal(sent("session/new").length, 1);
+		assert.equal(sent("session/resume").length, 1);
+		assert.deepEqual(prompts().slice(3), submitted ? [[{ type: "text", text: "crash" }]] : []);
+	});
+}
+
+it("keeps the idle checkpoint when aborted during resume", { timeout: 8000 }, async () => {
+	const messages = await longHistory();
+	cleanupSessionResources("c1");
+	const file = join(cacheDir(), readdirSync(cacheDir())[0]!);
+	const original = JSON.parse(readFileSync(file, "utf8"));
+	process.env.FAKE_AGY_LOST = "hang";
+	messages.push(user("pending"));
+	const stop = new AbortController();
+	const pending = ask(messages, { signal: stop.signal });
+	await waitForRequest("session/resume");
+	stop.abort();
+	assert.equal((await pending).stopReason, "aborted");
+	delete process.env.FAKE_AGY_LOST;
+	assert.equal(prompts().length, 3);
+	assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), original);
+	const next = await ask([...messages, user("next?")]);
+	assert.equal(next.stopReason, "stop", next.errorMessage);
+	assert.equal(sent("session/new").length, 1);
+	assert.deepEqual(
+		sent("session/resume").map(({ params }) => params.sessionId),
+		["s1", "s1"],
+	);
+	assert.deepEqual(prompts().slice(3), [
+		[
+			{ type: "text", text: "pending" },
+			{ type: "text", text: "next?" },
+		],
+	]);
+});
+
+it("retires the idle checkpoint on unconfirmed abort after submission", { timeout: 8000 }, async () => {
+	process.env.FAKE_AGY_CANCEL = "ignore";
+	const messages = await longHistory();
+	messages.push(user("quiet hang"));
+	const stop = new AbortController();
+	const pending = ask(messages, { signal: stop.signal });
+	await waitForRequest("session/prompt", 4);
+	stop.abort();
+	assert.equal((await pending).stopReason, "aborted");
+	assert.deepEqual(readdirSync(cacheDir()), []);
+	const next = await ask([...messages, user("next?")]);
+	assert.equal(next.stopReason, "error");
+	assert.match(next.errorMessage ?? "", /history replay/);
+	assert.equal(sent("session/resume").length, 0);
+	assert.equal(sent("session/new").length, 1);
+	assert.deepEqual(prompts().slice(3), [[{ type: "text", text: "quiet hang" }]]);
+});
+
+for (const revision of [1, 2]) {
+	it(`reads a 0.9.1 pointer only for its original launch: revision ${revision}`, async () => {
+		const start = user("echo original");
+		const first = await ask([start]);
+		assert.equal(first.stopReason, "stop", first.errorMessage);
+		cleanupSessionResources("c1");
+		// Freeze the 0.9.1 reader's path and full binding independently of the current writer.
+		const digest = (parts: string[]) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+		const file = join(cacheDir(), `${digest(["c1", "Be Pi."])}.json`);
+		const pointer = JSON.parse(readFileSync(file, "utf8"));
+		assert.equal(pointer.revision, 1);
+		assert.equal(pointer.binding, digest([file, env[SNAPSHOT_ENV]]));
+		assert.equal(pointer.sessionId, "s1");
+		assert.equal(pointer.last.id, first.responseId);
+		assert.equal(pointer.last.size, 2);
+		assert.match(pointer.last.digest, /^[0-9a-f]{64}$/);
+		// Downgrade the fixture to the exact fields the old writer emitted.
+		const { binding, sessionId, last } = pointer;
+		writeFileSync(file, JSON.stringify({ binding, sessionId, last }));
+		const launch = snapshot({ revision, policy: DEFAULTS }, 8765);
+		const next = await ask([start, first, user("echo next")], { env: { [SNAPSHOT_ENV]: JSON.stringify(launch) } });
+		assert.equal(next.stopReason, "stop", next.errorMessage);
+		assert.equal(sent("session/resume").length, revision === 1 ? 1 : 0);
+		assert.equal(sent("session/new").length, revision === 1 ? 1 : 2);
+		if (revision === 1) assert.deepEqual(prompts()[1], [{ type: "text", text: "echo next" }]);
+		else assert.match(JSON.stringify(prompts()[1]), /<conversation>.*echo next/);
+	});
+}
+
+it("rejects a copied resume pointer without consuming the original on rollback", async () => {
+	const start = user("echo original");
+	const first = await ask([start]);
+	cleanupSessionResources("c1");
+	// Change the absolute cache path only. A copied pointer is not a transferable session.
+	const isolated = join(folder, "other-home");
+	cpSync(cacheDir(), cacheDir(isolated), { recursive: true });
+	process.env.HOME = isolated;
+	const replay = await ask([start, first, user("echo probe")]);
+	assert.equal(replay.stopReason, "stop", replay.errorMessage);
+	assert.equal(sent("session/resume").length, 0);
+	assert.equal(sent("session/new").length, 2);
+	cleanupSessionResources("c1");
+	process.env.HOME = folder;
+	const rollback = await ask([start, first, user("echo rollback")]);
+	assert.equal(rollback.stopReason, "stop", rollback.errorMessage);
+	assert.equal(sent("session/resume").length, 1);
+	assert.deepEqual(prompts()[2], [{ type: "text", text: "echo rollback" }]);
+});
+
+const launchChanges: Record<string, Partial<Policy>> = {
+	proxy: { proxyPort: 9876 },
+	sandbox: { sandbox: false },
+	telemetry: { disableTelemetry: false },
+	nativeTools: { nativeTools: ["read_file"] },
+	idle: { idleMinutes: 6 },
+	wait: { waitSeconds: 60 },
+};
+for (const scenario of ["edited", "corrupt", "lost", ...Object.keys(launchChanges)]) {
 	it(`checks worker continuation before sending and replays once: ${scenario}`, async () => {
 		const start = user("echo original");
 		const first = await ask([start]);
 		cleanupSessionResources("c1");
 		if (scenario === "lost") process.env.FAKE_AGY_LOST = "1";
 		if (scenario === "corrupt") writeFileSync(join(cacheDir(), readdirSync(cacheDir())[0]!), "broken");
-		const changed = { [SNAPSHOT_ENV]: JSON.stringify(snapshot({ revision: 2, policy: DEFAULTS }, 8765)) };
+		const change = launchChanges[scenario];
+		const launch = snapshot(
+			{ revision: change ? 2 : 1, policy: { ...DEFAULTS, ...change } },
+			change?.proxyPort ?? 8765,
+		);
 		const answer = await ask([scenario === "edited" ? user("edit") : start, first, user("echo next")], {
-			env: scenario === "policy" ? changed : env,
+			env: { [SNAPSHOT_ENV]: JSON.stringify(launch) },
 		});
 		assert.equal(answer.stopReason, "stop", answer.errorMessage);
 		assert.equal(sent("session/resume").length, scenario === "lost" ? 1 : 0);
@@ -585,7 +805,7 @@ for (const mode of ["ignore", "late", "native"]) {
 						),
 					};
 		const pending = ask([start], { signal: stop.signal, env: launch });
-		await waitForPrompt();
+		await waitForRequest("session/prompt");
 		stop.abort();
 		assert.equal((await pending).stopReason, "aborted");
 		await ask([start, user("echo after")], { env: launch });
@@ -594,18 +814,18 @@ for (const mode of ["ignore", "late", "native"]) {
 	});
 }
 
-async function waitForPrompt() {
+async function waitForRequest(method: string, count = 1) {
 	for (let i = 0; i < 300; i++) {
-		if (existsSync(join(folder, "log")) && sent("session/prompt").length > 0) return;
+		if (existsSync(join(folder, "log")) && sent(method).length >= count) return;
 		await new Promise((r) => setTimeout(r, 10));
 	}
-	assert.fail("Fake ACP peer never got the prompt");
+	assert.fail(`Fake ACP peer never got ${method} #${count}`);
 }
 
 it("never resumes a cancelled input against a replacement prefix", async () => {
 	const stop = new AbortController();
 	const pending = ask([user("quiet hang")], { signal: stop.signal });
-	await waitForPrompt();
+	await waitForRequest("session/prompt");
 	stop.abort();
 	assert.equal((await pending).stopReason, "aborted");
 	assert.equal(readdirSync(cacheDir()).length, 1);
@@ -619,15 +839,22 @@ it("fails closed on oversized replay or current UTF-8 input, but never limits a 
 	const fresh = await ask([user(giant)]);
 	assert.ok(!existsSync(join(folder, "log")));
 	assert.equal(fresh.stopReason, "error");
-	assert.match(fresh.errorMessage ?? "", /CLI text limit/);
+	// Each UTF-8 character takes three bytes, plus two bytes for the single block's separator.
+	assert.match(fresh.errorMessage ?? "", /this input exceeds the safe CLI text limit/);
+	assert.match(fresh.errorMessage ?? "", /195,002 \/ 190,000 UTF-8 bytes including separators/);
+	assert.match(fresh.errorMessage ?? "", /Shorten the input/);
 	const first = await ask([user("echo small")]);
 	const oversized = await ask([user("echo small"), first, user(giant)]);
 	assert.equal(oversized.stopReason, "error");
+	assert.equal(oversized.errorMessage, fresh.errorMessage);
 	const retry = await ask([user("echo small"), first, user("echo ok")]);
 	assert.equal(retry.stopReason, "stop");
 	assert.deepEqual(prompts()[1], [{ type: "text", text: "echo ok" }]);
 	const rejected = await ask([user(giant), first, user("do not lose this instruction")]);
 	assert.equal(rejected.stopReason, "error");
-	assert.match(rejected.errorMessage ?? "", /history replay/);
+	// The replay includes both history labels, the earlier echo, the new input and nine separators.
+	assert.match(rejected.errorMessage ?? "", /this history replay exceeds the safe CLI text limit/);
+	assert.match(rejected.errorMessage ?? "", /195,200 \/ 190,000 UTF-8 bytes including separators/);
+	assert.match(rejected.errorMessage ?? "", /Compact the conversation.*larger model window won't raise this limit/);
 	assert.equal(sent("session/prompt").length, 2);
 });

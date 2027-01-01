@@ -1,7 +1,7 @@
 import { defineFacet, Translations } from "@earendil-works/pi-roam/v1";
-import { TerminalIcon, thingPage } from "@earendil-works/pi-roam/v1/web";
+import { PluginTexts, TerminalIcon, thingPage } from "@earendil-works/pi-roam/v1/web";
 import { AntigravityProvider } from "./contract.ts";
-import { messages } from "./messages.ts";
+import { messages, pluginTexts } from "./messages.ts";
 import { ProviderSettings, READ } from "./settings.tsx";
 
 export default defineFacet((_host, self) => {
@@ -13,4 +13,5 @@ export default defineFacet((_host, self) => {
 		settings: { component: ProviderSettings, read: READ },
 	});
 	self.contribute(Translations, messages.translations);
+	self.contribute(PluginTexts, pluginTexts);
 });

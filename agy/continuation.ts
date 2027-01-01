@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { received, type Snapshot } from "../policy.ts";
 import type { Checkpoint } from "./transcript.ts";
 
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -14,11 +15,18 @@ type Pointer = { sessionId: string; last: Checkpoint };
 export class Continuation {
 	readonly #dir = join(homedir(), ".cache", "pi", "edgardo.antigravity", "v1");
 	readonly #file: string;
-	readonly #binding: string;
+	readonly #launch: Snapshot;
 
 	constructor(conversation: string, system: string, launch: string) {
 		this.#file = join(this.#dir, `${hash(JSON.stringify([conversation, system]))}.json`);
-		this.#binding = hash(JSON.stringify([this.#file, launch]));
+		this.#launch = received(launch);
+	}
+
+	// Revision guards concurrent edits, not runtime compatibility. Verify every launch field at
+	// the saved revision. Legacy pointers omit it, so those still require an exact snapshot.
+	#binding(revision = this.#launch.revision): string {
+		const launch = JSON.stringify({ ...this.#launch, revision });
+		return hash(JSON.stringify([this.#file, launch]));
 	}
 
 	#private(): boolean {
@@ -45,9 +53,10 @@ export class Continuation {
 				(process.getuid && stat.uid !== process.getuid())
 			)
 				return undefined;
-			const { binding, sessionId, last } = JSON.parse(readFileSync(claimed, "utf8"));
+			const { binding, revision, sessionId, last } = JSON.parse(readFileSync(claimed, "utf8"));
 			if (
-				binding !== this.#binding ||
+				(revision !== undefined && (!Number.isSafeInteger(revision) || revision < 1)) ||
+				binding !== this.#binding(revision) ||
 				typeof sessionId !== "string" ||
 				!/^[\w-]{1,128}$/.test(sessionId) ||
 				!Number.isSafeInteger(last?.size) ||
@@ -69,7 +78,8 @@ export class Continuation {
 		try {
 			mkdirSync(this.#dir, { recursive: true, mode: 0o700 });
 			if (!this.#private()) return;
-			writeFileSync(temp, JSON.stringify({ ...pointer, binding: this.#binding }), { mode: 0o600, flag: "wx" });
+			const record = { ...pointer, revision: this.#launch.revision, binding: this.#binding() };
+			writeFileSync(temp, JSON.stringify(record), { mode: 0o600, flag: "wx" });
 			renameSync(temp, this.#file);
 		} catch {
 			// Caching is optional; never turn a completed model response into a retry.

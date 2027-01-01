@@ -24,7 +24,7 @@ import { explained } from "./acp.ts";
 import type { BridgeCall } from "./bridge.ts";
 import { Continuation } from "./continuation.ts";
 import { AntigravitySession, MissingSession, type Tokens } from "./session.ts";
-import { OversizedPrompt, replies, transcript } from "./transcript.ts";
+import { replies, transcript } from "./transcript.ts";
 
 /** How long calls made together may take to come. */
 const TOGETHER_MS = 60;
@@ -129,15 +129,15 @@ async function answer(
 		signal?.throwIfAborted();
 		signal?.addEventListener("abort", abort, { once: true });
 		out.start();
-		if (results) {
-			session.resume(results);
+		const settings = {
+			model: model.id,
+			level: options?.reasoning,
+			tools: tools.map(({ name, description, parameters }) => ({ name, description, parameters })),
+			system: getCurrentSystemPrompt(context.messages),
+		};
+		if (session.handoff) {
+			session.resume(results, settings);
 		} else {
-			const settings = {
-				model: model.id,
-				level: options?.reasoning,
-				tools: tools.map(({ name, description, parameters }) => ({ name, description, parameters })),
-				system: getCurrentSystemPrompt(context.messages),
-			};
 			try {
 				await session.start(news ?? history.messages, settings);
 			} catch (error) {
@@ -165,17 +165,16 @@ async function answer(
 				signal?.throwIfAborted();
 				if (single) session.close();
 				else {
-					session.last = history.remember(out.message);
-					if (event.kind === "done" && session.last) cache()?.save({ sessionId: session.id, last: session.last });
-					session.rest();
+					session.rest(history.remember(out.message), event.kind === "done" ? "idle" : "tools");
+					if (session.idle) cache()?.save(session.idle);
 				}
 				return out.done(event.kind === "call" ? "toolUse" : event.reason === "max_tokens" ? "length" : "stop");
 			}
 		}
 	} catch (error) {
-		// Local preflight rejection did not advance the CLI. Preserve a previously matched pointer.
-		if (error instanceof OversizedPrompt && news && session.last)
-			cache()?.save({ sessionId: session.id, last: session.last });
+		// Only the matched idle boundary can survive preparation. Starting a prompt retires it
+		// before submission, even if the CLI exits without acknowledging the request.
+		if (news && session.idle) cache()?.save(session.idle);
 		// A confirmed stop with no uncommitted output may resume at Pi's exact input boundary.
 		if (!single && cancelled && (await cancelled)) {
 			const last = history.interrupted();

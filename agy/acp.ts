@@ -10,7 +10,7 @@ export type Json = Record<string, unknown>;
 /** What the process asks and tells. */
 export type AcpHandlers = {
 	/** A `session/update`. */
-	update(update: Json): void;
+	update(update: Json, sessionId: string): void;
 	/** A `session/request_permission`: answers the chosen option's id, `undefined` when cancelled. */
 	permission(request: Json): Promise<string | undefined>;
 	/** The process ended on its own. */
@@ -136,7 +136,7 @@ export class AcpProcess {
 
 	#asked(method: string, { id, params }: Json): void {
 		if (method === "session/update") {
-			this.#handlers.update(asRecord(asRecord(params).update));
+			this.#handlers.update(asRecord(asRecord(params).update), asText(asRecord(params).sessionId));
 			return;
 		}
 		if (id === undefined) return;
@@ -171,7 +171,7 @@ export class AcpProcess {
 export function initialize(agy: AcpProcess): Promise<Json> {
 	return agy.request("initialize", {
 		protocolVersion: 1,
-		clientInfo: { name: "pi-roam-antigravity", title: "Pi Roam", version: "0.9.0" },
+		clientInfo: { name: "pi-roam-antigravity", title: "Pi Roam", version: "0.9.3" },
 		clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
 	});
 }

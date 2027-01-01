@@ -111,8 +111,6 @@ function history(m: Message): Block[] {
 	return [text(`[${label}]\n`), ...blocks, text("\n")];
 }
 
-export class OversizedPrompt extends Error {}
-
 /** New and resumed processes get the effective prompt at open. Only a live process needs the deltas. */
 export function promptFor(messages: readonly Message[], opened: boolean): Block[] {
 	const input = opened ? messages.filter((m) => m.role !== "system") : messages;
@@ -134,10 +132,14 @@ export function promptFor(messages: readonly Message[], opened: boolean): Block[
 	for (const block of blocks) {
 		if (block.type === "text") bytes += Buffer.byteLength(block.text) + 2;
 	}
-	if (bytes > 190_000)
-		throw new OversizedPrompt(
-			`Antigravity stopped before sending: this ${last ? "history replay" : "input"} exceeds the safe CLI text limit (190,000 UTF-8 bytes). Compact the conversation, shorten the input or switch providers.`,
+	if (bytes > 190_000) {
+		const advice = last
+			? "Compact the conversation or use another provider. A larger model window won't raise this limit."
+			: "Shorten the input or use another provider.";
+		throw new Error(
+			`Antigravity stopped before sending: this ${last ? "history replay" : "input"} exceeds the safe CLI text limit (${bytes.toLocaleString("en-US")} / 190,000 UTF-8 bytes including separators). ${advice}`,
 		);
+	}
 	return blocks;
 }
 

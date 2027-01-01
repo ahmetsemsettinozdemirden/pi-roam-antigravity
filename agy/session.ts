@@ -9,15 +9,7 @@ import { join } from "node:path";
 import type { Message } from "@earendil-works/pi-roam/v1/worker";
 import { received, type Snapshot } from "../policy.ts";
 import { AcpError, AcpProcess, asList, asRecord, asText, initialize, type Json, NOT_FOUND } from "./acp.ts";
-import {
-	type BridgeCall,
-	type BridgedTool,
-	type BridgeResult,
-	failed,
-	SERVER,
-	ToolBridge,
-	WAIT_TOOL,
-} from "./bridge.ts";
+import { type BridgeCall, type BridgedTool, type BridgeResult, SERVER, ToolBridge, WAIT_TOOL } from "./bridge.ts";
 import { optionOf } from "./model.ts";
 import { checkCapabilities, checkCommands, installAgent, PROFILE_HELP, providerFlags } from "./profile.ts";
 import { type Checkpoint, instructions, promptFor } from "./transcript.ts";
@@ -53,14 +45,27 @@ const NUDGES_MAX = 3;
 const NUDGE =
 	`That tool of yours is refused here. Do it with the "${SERVER}" MCP tools instead, or, if they can't, answer ` +
 	"without it. Don't mention this note.";
+const UNDELIVERED =
+	"Antigravity ended before all Pi tool results were collected. Results or follow-ups were not delivered. Check completed work before continuing.";
 const NO_TOKENS: Tokens = { input: 0, output: 0, cached: 0, thought: 0 };
 
 /** Only a missing session at open (before any prompt) permits a cold retry. */
 export class MissingSession extends Error {}
 
+type Selection = "model" | "thought_level";
+
+function confirmSelection(options: unknown, category: Selection, value: string): void {
+	if (optionOf(options, category)?.value !== value) {
+		const label = category === "model" ? "model" : "thinking level";
+		throw new Error(
+			`Antigravity didn't confirm the requested ${label} (${value}). Refresh its models and try again.`,
+		);
+	}
+}
+
 export class AntigravitySession {
-	/** The Pi history through the last answer this instance saw. */
-	last: Checkpoint | undefined;
+	// A tool handoff matches Pi's next request, but isn't an idle CLI conversation.
+	#boundary: { kind: "idle" | "tools"; last: Checkpoint } | undefined;
 	/** A per-open delimiter so ordinary tool output cannot predict Pi's follow-up marker. */
 	readonly followUpTag = `pi_update_${randomUUID()}`;
 	readonly #launch: Snapshot;
@@ -76,6 +81,7 @@ export class AntigravitySession {
 	readonly #handed = new Set<string>();
 	#wake: (() => void) | undefined;
 	#running = false;
+	#selection: Pick<TurnSettings, "model" | "level"> | undefined;
 	#turnDone: Promise<void> | undefined;
 	#partial = false;
 	#cancelled = false;
@@ -106,9 +112,21 @@ export class AntigravitySession {
 		return this.#id;
 	}
 
+	get last(): Checkpoint | undefined {
+		return this.#boundary?.last;
+	}
+
+	get handoff(): boolean {
+		return this.#boundary?.kind === "tools";
+	}
+
+	get idle() {
+		return this.#boundary?.kind === "idle" ? { sessionId: this.#id, last: this.#boundary.last } : undefined;
+	}
+
 	restore(pointer: { sessionId: string; last: Checkpoint }): void {
 		this.#id = pointer.sessionId;
-		this.last = pointer.last;
+		this.#boundary = { kind: "idle", last: pointer.last };
 	}
 
 	/** Whether a turn is under way (maybe waiting for Pi's tools). */
@@ -124,8 +142,6 @@ export class AntigravitySession {
 	/** Starts a turn with the selected Pi messages. */
 	async start(messages: readonly Message[], settings: TurnSettings): Promise<void> {
 		clearTimeout(this.#timer);
-		// A call Antigravity stopped waiting for is told in the prompt.
-		this.resume(new Map());
 		this.#events = [];
 		this.#counted = NO_TOKENS;
 		this.#refused = false;
@@ -134,21 +150,49 @@ export class AntigravitySession {
 		const prompt = promptFor(messages, opening);
 		if (opening) await this.#open(settings, offered);
 		await this.#choose("model", settings.model);
-		if (settings.level !== undefined) await this.#choose("thought_level", settings.level);
+		// Models without a thinking control need no switch for off. Any explicit reasoning level must match.
+		const { level } = settings;
+		const selectLevel =
+			level !== undefined && (level !== "off" || optionOf(this.#options, "thought_level") !== undefined);
+		if (selectLevel) await this.#choose("thought_level", level);
 		// Asks before its own tools act: `#allow` answers.
 		await this.#choose("mode", "default");
+		// Each config change can replace the entire set, including choices already confirmed.
+		confirmSelection(this.#options, "model", settings.model);
+		if (selectLevel) confirmSelection(this.#options, "thought_level", level);
+		// No failure after this point can prove the previous position is still current.
+		// In particular, a rejected prompt or a dead process also resets #running.
+		this.#boundary = undefined;
+		this.#selection = { model: settings.model, level };
 		this.#running = true;
 		this.#cancelled = false;
 		this.#partial = false;
 		this.#turnDone = this.#turn(prompt);
 	}
 
-	/** Gives the open calls their results; one without a result fails. */
-	resume(results: ReadonlyMap<string, BridgeResult>): void {
+	/** An MCP reply continues a submitted prompt. It cannot switch that prompt's model. */
+	resume(results: ReadonlyMap<string, BridgeResult> | undefined, settings: TurnSettings): void {
 		clearTimeout(this.#timer);
+		const bridge = this.#bridge;
+		if (!this.#running || !bridge || !results) throw new Error(UNDELIVERED);
+		if (this.#selection?.model !== settings.model || this.#selection.level !== settings.level)
+			throw new Error(
+				"The model or thinking level changed during a tool call. Stopped before sending results or follow-ups to the previous model. Check completed work before continuing.",
+			);
+		// The CLI still has its original declarations. Narrow that set now; additions and
+		// replacements require a new process on the next prompt. Check already queued calls too.
+		if (this.#offered !== JSON.stringify(settings.tools)) {
+			const current = new Set(settings.tools.map((tool) => JSON.stringify(tool)));
+			bridge.tools = bridge.tools.filter((tool) => current.has(JSON.stringify(tool)));
+			this.#offered = "";
+			for (const event of this.#events) {
+				if (event.kind === "call" && !bridge.tools.some((tool) => tool.name === event.call.name))
+					throw new Error("A queued tool is no longer available. Check completed work before continuing.");
+			}
+		}
 		this.#partial = this.#events.some((event) => event.kind === "text" || event.kind === "call");
-		for (const id of this.waiting)
-			this.#bridge?.settle(id, results.get(id) ?? failed("Pi has no result for this call."));
+		for (const [id, result] of results) bridge.settle(id, result);
+		this.#handed.clear();
 	}
 
 	/** The next event, once there is one. */
@@ -165,6 +209,7 @@ export class AntigravitySession {
 	/** The further calls told within `ms`: Antigravity makes several at once. */
 	async moreCalls(ms: number): Promise<BridgeCall[]> {
 		await new Promise((resolve) => setTimeout(resolve, ms));
+		if (!this.#running) throw new Error(UNDELIVERED);
 		const calls = this.#events.flatMap((event) => (event.kind === "call" ? [event.call] : []));
 		this.#events = this.#events.filter(({ kind }) => kind !== "call");
 		for (const { id } of calls) this.#handed.add(id);
@@ -172,9 +217,10 @@ export class AntigravitySession {
 	}
 
 	/** Keeps the session for a next request, for a while. */
-	rest(): void {
+	rest(last: Checkpoint | undefined, kind: "idle" | "tools"): void {
 		clearTimeout(this.#timer);
-		const open = this.#running;
+		this.#boundary = last && { kind, last };
+		const open = kind === "tools";
 		// Resumed by its id when `agy` ended while idle; an open call can't outlive it.
 		this.#timer = setTimeout(
 			() => (open ? this.close() : this.#stop()),
@@ -265,25 +311,30 @@ export class AntigravitySession {
 					error instanceof AcpError &&
 					(error.code === NOT_FOUND ||
 						(error.code === -32603 && error.message.startsWith(`Failed to read session ${this.#id};`)))
-				)
+				) {
+					this.#boundary = undefined;
 					throw new MissingSession();
+				}
 				throw error;
 			}
-			if (opened.sessionId !== undefined && opened.sessionId !== this.#id)
+			if (opened.sessionId !== undefined && opened.sessionId !== this.#id) {
+				this.#boundary = undefined;
 				throw new Error("Antigravity resumed a different session.");
+			}
 		}
 		await checkCommands(commands.promise);
 		if (this.#id === "") this.#id = asText(opened.sessionId);
 		this.#options = opened.configOptions;
 	}
 
-	async #choose(category: string, value: string): Promise<void> {
+	async #choose(category: Selection | "mode", value: string): Promise<void> {
 		const option = optionOf(this.#options, category);
-		if (option === undefined || option.value === value) return;
-		if (!option.values.some((one) => one.value === value)) {
-			if (category !== "model") return;
+		if (option?.value === value) return;
+		if (!option?.id || !option.values.some((one) => one.value === value)) {
+			if (category === "mode") return;
+			const label = category === "model" ? "model" : "thinking level";
 			throw new Error(
-				`Antigravity doesn't offer ${value} to this account now. Refresh its models and choose another.`,
+				`Antigravity doesn't offer the requested ${label} (${value}). Refresh its models and choose another.`,
 			);
 		}
 		const { configOptions } = await this.#agy!.request("session/set_config_option", {
@@ -291,6 +342,7 @@ export class AntigravitySession {
 			configId: option.id,
 			value,
 		});
+		if (category !== "mode") confirmSelection(configOptions, category, value);
 		this.#options = configOptions;
 	}
 
@@ -305,6 +357,9 @@ export class AntigravitySession {
 				this.#diagnostic = "";
 				const { stopReason, usage } = await agy.request("session/prompt", { sessionId: this.#id, prompt: next });
 				if (!this.#running) return;
+				// Settling Pi's promise isn't delivery: the CLI may never retrieve a timed-out reply.
+				if (this.#bridge?.pending && (stopReason === "end_turn" || stopReason === "max_tokens"))
+					throw new Error(UNDELIVERED);
 				// 1.6.6 sometimes streams an executor failure as an entire reply with no model usage.
 				if (
 					stopReason === "end_turn" &&

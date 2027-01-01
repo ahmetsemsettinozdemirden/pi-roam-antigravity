@@ -1,4 +1,12 @@
 import { antigravityPlugin } from "./plugin.ts";
+
+export const pluginTexts = ["zh-Hans", "zh-Hant"].map((locale) => ({
+	locale,
+	plugins: {
+		[antigravityPlugin.name]: { title: "Antigravity", description: "在 Pi Roam 中使用 Antigravity 模型。" },
+	},
+}));
+
 export const messages = antigravityPlugin.messages({
 	en: {
 		title: "Antigravity",
@@ -6,7 +14,7 @@ export const messages = antigravityPlugin.messages({
 		ownerRequired: "Only a Pi owner can edit these settings.",
 		conflict: "Settings changed elsewhere. Reload before editing.",
 		invalidPolicy: "Invalid settings. Check the numeric limits and model IDs.",
-		notListed: "Model discovery failed. Check the CLI, sign-in and network settings, then refresh.",
+		notListed: "Model discovery failed or was incomplete. Check sign-in and network settings, then refresh.",
 		signInAgain: "Run agy login in a terminal, then refresh.",
 		models: "Model context",
 		override: "Override",
@@ -43,20 +51,20 @@ export const messages = antigravityPlugin.messages({
 		stateChanged: "Settings changed. Refresh to check discovery.",
 		stateNetwork: "Invalid deployment proxy. Fix the environment first.",
 		stateMigration: "Import failed. Review the defaults, then explicitly save replacements and refresh.",
-		stale: "Showing last known models.",
+		stale: "Some capacities may be from a previous check.",
 		offline: "Not currently listed",
 		counts: "models",
 		saved: "Saved",
 		unset: "Unknown",
 		effective: "Effective",
 	},
-	zh: {
+	"zh-Hans": {
 		title: "Antigravity",
 		preferences: "提供方设置",
 		ownerRequired: "仅 Pi 所有者可修改设置。",
 		conflict: "设置已变更，请重新载入后编辑。",
 		invalidPolicy: "设置无效，请检查数值范围和模型 ID。",
-		notListed: "模型发现失败，请检查 CLI、登录和网络设置后刷新。",
+		notListed: "模型发现失败或不完整，请检查登录和网络设置后刷新。",
 		signInAgain: "在终端执行 agy login 后刷新。",
 		models: "模型上下文",
 		override: "单模型上限",
@@ -92,7 +100,7 @@ export const messages = antigravityPlugin.messages({
 		stateChanged: "设置已更改，请刷新模型以检测。",
 		stateNetwork: "部署代理无效，请先修正环境配置。",
 		stateMigration: "导入失败，请确认默认值，明确保存替代配置后刷新。",
-		stale: "正在显示上次成功发现的模型。",
+		stale: "部分容量可能沿用上次确认的值。",
 		offline: "暂未列出",
 		counts: "个模型",
 		saved: "已保存",
