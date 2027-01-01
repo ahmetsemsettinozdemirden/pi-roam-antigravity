@@ -85,7 +85,9 @@ with a fresh user input and optional system updates. The old process and bridge 
 - ACP accepts prompt blocks rather than a native role history. Replay labels earlier speakers, calls and
   results (including IDs and failures), preserves ordered text and images, and omits private thinking,
   signatures and tool diagnostics. It does not call tools to reconstruct their output. A UTF-8 byte
-  preflight rejects unsafe prompts rather than dropping either old context or the newest request.
+  preflight keeps new input intact. Large cold histories use a labeled preview and `read_pi_history` on the
+  session's authenticated bridge. The in-memory index contains only selected model-visible blocks. A saved
+  count rebuilds it only from the verified prefix. Without tools, oversized replays still stop before sending.
 - During an open turn, the bridge returns each result to its call and attaches any follow-up messages
   once to the last reply with a session-specific delimiter described in the system instructions. This
   is a formatting convention, not an authorization check. Result size alone never forces a replay.

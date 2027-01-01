@@ -2,7 +2,7 @@
 
 ## CLI and network
 
-The plugin uses the Antigravity CLI installed on the Pi host. It has been tested with version 1.6.6.
+The plugin uses the Antigravity CLI installed on the Pi host. It has been tested with version 1.6.7.
 If `agy` is not on Pi's `PATH`, set `PI_ANTIGRAVITY_COMMAND` to the executable path. Do not include arguments.
 
 Model discovery and new sessions use the same network policy, in this order:
@@ -58,6 +58,13 @@ Antigravity CLI 1.6.7 was observed dropping text near 192,000 UTF-8 bytes in one
 allows 190,000 bytes including an allowance for block separators, leaving room for CLI wrapping. This is a
 conservative transport check, not a token estimate. It applies to new input and replay, not the full size
 of a resumed conversation, the image payloads, or MCP tool results. Raising the model window cannot fix it.
+
+When history alone would exceed the limit or the 30 MiB media budget, a tool-enabled cold replay
+sends the start and recent end of the history with a notice, preserving the latest input separately.
+`read_pi_history` on the private Pi bridge can search literal text, page by offset or retrieve an image
+from that replay only. No additional conversation data goes into the checkpoint. Earlier details may
+need an explicit lookup. The reader is not available in tool-free sessions or on a name collision.
+Single images over 20 MiB and current requests that cannot fit still stop before submission.
 
 If the provider stops before sending, shorten a large message. For a large history, compact it in Pi if
 possible or use another provider to summarize it, then continue with that summary. Do not resend the same

@@ -7,6 +7,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from "node:net";
 import { uuidv7 } from "@earendil-works/pi-roam/v1";
 import { asRecord, asText, type Json } from "./acp.ts";
+import { HISTORY, type History } from "./history.ts";
 
 /** The server's name in the session; Antigravity calls its tool `bash` `mcp_pi_bash`. */
 export const SERVER = "pi";
@@ -27,6 +28,7 @@ const BODY_MAX = 16 * 1024 * 1024;
 
 export class ToolBridge {
 	tools: readonly BridgedTool[] = [];
+	archive: History | undefined;
 	readonly #token = randomBytes(32).toString("base64url");
 	readonly #called: (call: BridgeCall) => void;
 	readonly #holdMs: number;
@@ -87,6 +89,7 @@ export class ToolBridge {
 
 	close(): void {
 		this.#closed = true;
+		this.archive = undefined;
 		for (const settle of [...this.#open.values()]) settle(failed("Pi stopped this turn."));
 		this.#server?.close();
 		this.#server?.closeAllConnections();
@@ -125,6 +128,7 @@ export class ToolBridge {
 								description,
 								inputSchema: { type: "object", properties: {}, ...asRecord(parameters) },
 							})),
+							...(this.archive ? [HISTORY] : []),
 							WAIT,
 						],
 					},
@@ -139,6 +143,7 @@ export class ToolBridge {
 	#call(params: Json, response: ServerResponse): Promise<BridgeResult> | BridgeResult {
 		const name = asText(params.name);
 		const args = asRecord(params.arguments);
+		if (name === HISTORY.name && this.archive) return this.archive.read(args);
 		if (name === WAIT_TOOL) return this.#held(asText(args.id), response);
 		if (!this.tools.some((tool) => tool.name === name)) return failed(`Pi offers no tool ${name} now.`);
 		const id = `agy_${uuidv7()}`;

@@ -139,7 +139,7 @@ async function answer(
 			session.resume(results, settings);
 		} else {
 			try {
-				await session.start(news ?? history.messages, settings);
+				await session.start(news ?? history.messages, settings, history.messages);
 			} catch (error) {
 				if (!(error instanceof MissingSession) || signal?.aborted) throw error;
 				const launch = session.launchSnapshot;
@@ -178,7 +178,7 @@ async function answer(
 		// A confirmed stop with no uncommitted output may resume at Pi's exact input boundary.
 		if (!single && cancelled && (await cancelled)) {
 			const last = history.interrupted();
-			if (last) cache()?.save({ sessionId: session.id, last });
+			if (last) cache()?.save({ sessionId: session.id, last: session.checkpoint(last) });
 		}
 		session.close();
 		out.failed(signal?.aborted === true, explained(error));

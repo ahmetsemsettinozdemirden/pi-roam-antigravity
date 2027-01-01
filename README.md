@@ -41,11 +41,10 @@ sends only new messages, even after an idle worker exits or a clean stop. Resumi
 cancelled task. Changing just the context limit preserves new checkpoints across worker restarts.
 A local cache holds session identifiers and verification metadata, not a copy of the chat.
 
-If Pi's history has changed, the provider may need to send that history again. The CLI can silently discard
-the end of a large input, including your newest instruction. The provider therefore stops **before sending**
-if a single prompt exceeds its [safe text budget](OPERATIONS.md#conversation-recovery). This is separate
-from the model's context window. It does not cap tool replies: Antigravity may show the model a preview
-of a long result and save the full output in a local file. Reading it requires a tool with access.
+When replaying large conversations with Pi tools, the CLI receives a labeled preview and the newest input.
+It can look up earlier text and images using a session-only, read-only history tool. This is not the same
+as attending to every detail all at once. The [safe input limits](OPERATIONS.md#conversation-recovery)
+still apply to new messages, sessions without tools, and compaction. The CLI can shorten large tool results.
 
 Change models or thinking levels **between** turns. If you switch while the CLI is waiting for Pi tool
 results, the provider stops rather than giving the old model new instructions under the new model's name.

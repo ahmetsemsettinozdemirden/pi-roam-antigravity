@@ -16,6 +16,7 @@ import {
 } from "@earendil-works/pi-roam/v1/worker";
 import { modelOf, offeredModels } from "../agy/model.ts";
 import { streamAntigravity } from "../agy/provider.ts";
+import { replayHistory } from "../agy/transcript.ts";
 
 import { DEFAULTS, type Policy, SNAPSHOT_ENV, snapshot } from "../policy.ts";
 
@@ -629,20 +630,26 @@ for (const scenario of ["crash", "lost", "wrong-id"]) {
 		const submitted = scenario === "crash";
 		if (!submitted) process.env.FAKE_AGY_LOST = scenario === "lost" ? "1" : "wrong-id";
 		messages.push(user(submitted ? "crash" : "pending"));
-		const failed = await ask(messages);
+		const reply = await ask(messages);
 		delete process.env.FAKE_AGY_LOST;
-		assert.equal(failed.stopReason, "error");
-		assert.match(
-			failed.errorMessage ?? "",
-			submitted ? /CLI ended/ : scenario === "lost" ? /history replay/ : /different session/,
-		);
-		assert.deepEqual(readdirSync(cacheDir()), []);
+		// A confirmed missing session is the only case where a fresh prompt is safe immediately.
+		if (scenario === "lost") {
+			assert.equal(reply.stopReason, "stop", reply.errorMessage);
+			assert.match(prompts()[3]![0]!.text!, /read_pi_history/);
+			assert.equal(prompts()[3]!.at(-1)!.text, "pending");
+			messages.push(reply);
+		} else {
+			assert.equal(reply.stopReason, "error");
+			assert.match(reply.errorMessage ?? "", submitted ? /CLI ended/ : /different session/);
+			assert.deepEqual(readdirSync(cacheDir()), []);
+			assert.deepEqual(prompts().slice(3), submitted ? [[{ type: "text", text: "crash" }]] : []);
+		}
 		const next = await ask([...messages, user("next?")]);
-		assert.equal(next.stopReason, "error");
-		assert.match(next.errorMessage ?? "", /history replay/);
-		assert.equal(sent("session/new").length, 1);
+		assert.equal(next.stopReason, "stop", next.errorMessage);
+		assert.equal(sent("session/new").length, 2);
 		assert.equal(sent("session/resume").length, 1);
-		assert.deepEqual(prompts().slice(3), submitted ? [[{ type: "text", text: "crash" }]] : []);
+		assert.equal(prompts().at(-1)!.at(-1)!.text, "next?");
+		if (scenario !== "lost") assert.match(prompts().at(-1)![0]!.text!, /read_pi_history/);
 	});
 }
 
@@ -687,11 +694,12 @@ it("retires the idle checkpoint on unconfirmed abort after submission", { timeou
 	assert.equal((await pending).stopReason, "aborted");
 	assert.deepEqual(readdirSync(cacheDir()), []);
 	const next = await ask([...messages, user("next?")]);
-	assert.equal(next.stopReason, "error");
-	assert.match(next.errorMessage ?? "", /history replay/);
+	assert.equal(next.stopReason, "stop", next.errorMessage);
 	assert.equal(sent("session/resume").length, 0);
-	assert.equal(sent("session/new").length, 1);
-	assert.deepEqual(prompts().slice(3), [[{ type: "text", text: "quiet hang" }]]);
+	assert.equal(sent("session/new").length, 2);
+	assert.deepEqual(prompts()[3], [{ type: "text", text: "quiet hang" }]);
+	assert.match(prompts()[4]![0]!.text!, /read_pi_history/);
+	assert.equal(prompts()[4]!.at(-1)!.text, "next?");
 });
 
 for (const revision of [1, 2]) {
@@ -834,7 +842,7 @@ it("never resumes a cancelled input against a replacement prefix", async () => {
 	assert.equal(sent("session/new").length, 2);
 });
 
-it("fails closed on oversized replay or current UTF-8 input, but never limits a matching prefix or MCP replies", async () => {
+it("keeps current UTF-8 input intact, pages only history, and refuses oversized input without tools", async () => {
 	const giant = "字".repeat(65000);
 	const fresh = await ask([user(giant)]);
 	assert.ok(!existsSync(join(folder, "log")));
@@ -850,11 +858,87 @@ it("fails closed on oversized replay or current UTF-8 input, but never limits a 
 	const retry = await ask([user("echo small"), first, user("echo ok")]);
 	assert.equal(retry.stopReason, "stop");
 	assert.deepEqual(prompts()[1], [{ type: "text", text: "echo ok" }]);
-	const rejected = await ask([user(giant), first, user("do not lose this instruction")]);
+	const replay = [user(giant), first, user("do not lose this instruction")];
+	const paged = await ask(replay);
+	assert.equal(paged.stopReason, "stop", paged.errorMessage);
+	const blocks = prompts().at(-1)!;
+	assert.match(blocks[0]!.text!, /read_pi_history/);
+	assert.deepEqual(blocks.at(-1), { type: "text", text: "do not lose this instruction" });
+	assert.ok(blocks.reduce((n, b) => n + Buffer.byteLength(b.text ?? "") + 2, 0) <= 190000);
+	const rejected = await streamAntigravity(
+		model,
+		normalizeContext({ systemPrompt: "Be Pi.", messages: replay, tools: [] }),
+		{ env },
+	).result();
 	assert.equal(rejected.stopReason, "error");
-	// The replay includes both history labels, the earlier echo, the new input and nine separators.
 	assert.match(rejected.errorMessage ?? "", /this history replay exceeds the safe CLI text limit/);
-	assert.match(rejected.errorMessage ?? "", /195,200 \/ 190,000 UTF-8 bytes including separators/);
-	assert.match(rejected.errorMessage ?? "", /Compact the conversation.*larger model window won't raise this limit/);
-	assert.equal(sent("session/prompt").length, 2);
+	assert.equal(sent("session/prompt").length, 3);
+});
+
+it("looks up a paged result and image over MCP, resumes only the same prefix, and retires edited data", async () => {
+	const first = await ask([user("small")]);
+	const pad = "x".repeat(120000);
+	const lookup = user('history lookup {"query":"index-key"}');
+	const messages = [
+		user("start"),
+		first,
+		result("large", `${pad}index-key = WOOD587${pad}`),
+		illustrated,
+		first,
+		lookup,
+	];
+	const found = await ask(messages);
+	assert.equal(found.stopReason, "stop", found.errorMessage);
+	assert.match(textOf(found), /WOOD587/);
+	assert.doesNotMatch(JSON.stringify(prompts().at(-1)), /WOOD587/);
+	assert.ok(!readFileSync(join(cacheDir(), readdirSync(cacheDir())[0]!), "utf8").includes("WOOD587"));
+	cleanupSessionResources("c1");
+	const again = await ask([...messages, found, user('history lookup {"image":1}')]);
+	assert.equal(again.stopReason, "stop", again.errorMessage);
+	assert.equal(sent("session/resume").length, 1);
+	assert.deepEqual(sent("test/result").at(-1).result.content, [picture]);
+	const edited = await ask([user("short"), first, lookup]);
+	assert.doesNotMatch(textOf(edited), /WOOD587/);
+	assert.equal(sent("test/result").length, 2);
+});
+it("never buries a stop between tool results in paged context", async () => {
+	const large = "q".repeat(110000);
+	const answer = await ask([result("one", large), user("STOP-NOW"), result("two", large)]);
+	assert.equal(answer.stopReason, "stop", answer.errorMessage);
+	const sent = prompts()[0]!;
+	assert.match(sent[0]!.text!, /read_pi_history/);
+	assert.equal(sent.slice(1).filter((b) => b.text === "STOP-NOW").length, 1);
+	assert.doesNotMatch(JSON.stringify(sent), /Continue from where it stopped/);
+});
+
+it("withdraws paged access before settling a pending tool if Pi removes all tools", async () => {
+	const first = await ask([user("small")]);
+	const history = [user("x".repeat(220000)), first, user("two tools")];
+	const call = await ask(history);
+	assert.equal(call.stopReason, "toolUse", call.errorMessage);
+	const changed = await streamAntigravity(
+		model,
+		normalizeContext({
+			systemPrompt: "Be Pi.",
+			messages: [...history, call, ...callsOf(call).map((c) => result(c.id, "answer"))],
+			tools: [],
+		}),
+		{ sessionId: "c1", env },
+	).result();
+	assert.equal(changed.stopReason, "error");
+	assert.match(changed.errorMessage ?? "", /withdrew the history reader/);
+});
+
+it("validates the number of archived messages after removing system updates", () => {
+	assert.throws(() => replayHistory([update("x"), user("new")], 2), /Invalid history checkpoint/);
+	assert.throws(() => replayHistory([user("new")], 1), /Invalid history checkpoint/);
+});
+
+it("does not tell the agent to continue after a user stop in an ordinary tool batch", async () => {
+	const answer = await ask([result("one", "started"), user("STOP-NOW"), result("two", "done")]);
+	assert.equal(answer.stopReason, "stop", answer.errorMessage);
+	const input = prompts()[0]!;
+	assert.match(input.at(-1)!.text!, /Honor any stop/);
+	assert.equal(input.filter((b) => b.text === "STOP-NOW").length, 1);
+	assert.doesNotMatch(JSON.stringify(input), /Continue (this|from)/);
 });

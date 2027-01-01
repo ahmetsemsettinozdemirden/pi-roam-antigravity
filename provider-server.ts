@@ -377,7 +377,14 @@ export function serveProvider(
 			const things = await ctx.get(Things, {});
 			const by = { kind: "plugin" as const, plugin: antigravityPlugin.name };
 			const made = { workspace: await things.pi({}, ctx), name: NAME, input: {}, by, key: "antigravity" };
-			await makeThing(things, AntigravityProvider, made, ctx);
+			const { thing } = await makeThing(things, AntigravityProvider, made, ctx);
+			// Keep the catalog alive between pickers. A scheduled session or subagent can be the
+			// first reader after idle and Pi validates its model before discovery can finish.
+			await ctx.get(AntigravityCatalog, { thing });
+			const signal = ctx.abortSignal;
+			if (signal && !signal.aborted) {
+				await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+			}
 		});
 	});
 }

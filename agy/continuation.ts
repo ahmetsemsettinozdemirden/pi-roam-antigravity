@@ -61,6 +61,8 @@ export class Continuation {
 				!/^[\w-]{1,128}$/.test(sessionId) ||
 				!Number.isSafeInteger(last?.size) ||
 				last.size < 1 ||
+				(last.paged !== undefined &&
+					(!Number.isSafeInteger(last.paged) || last.paged < 1 || last.paged >= last.size)) ||
 				!/^[0-9a-f]{64}$/.test(last.digest) ||
 				!(last.id === null || typeof last.id === "string")
 			)

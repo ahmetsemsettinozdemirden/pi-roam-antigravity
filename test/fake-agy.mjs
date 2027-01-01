@@ -222,6 +222,13 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 				);
 				return;
 			}
+			if (text.startsWith("history lookup ")) {
+				const args = JSON.parse(text.slice("history lookup ".length));
+				return void pi("mcp_pi_read_pi_history", args).then((t) => {
+					say(t || "no text");
+					end("end_turn");
+				});
+			}
 			if (text === "own tool") {
 				void pi("write_file", { Path: "/x" }).then(() => end("end_turn"));
 				return;

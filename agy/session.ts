@@ -10,9 +10,10 @@ import type { Message } from "@earendil-works/pi-roam/v1/worker";
 import { received, type Snapshot } from "../policy.ts";
 import { AcpError, AcpProcess, asList, asRecord, asText, initialize, type Json, NOT_FOUND } from "./acp.ts";
 import { type BridgeCall, type BridgedTool, type BridgeResult, SERVER, ToolBridge, WAIT_TOOL } from "./bridge.ts";
+import { HISTORY, type History } from "./history.ts";
 import { optionOf } from "./model.ts";
 import { checkCapabilities, checkCommands, installAgent, PROFILE_HELP, providerFlags } from "./profile.ts";
-import { type Checkpoint, instructions, promptFor } from "./transcript.ts";
+import { type Checkpoint, instructions, promptFor, replayHistory } from "./transcript.ts";
 
 /** Tokens of one model call, or of all calls of a turn so far. */
 export type Tokens = {
@@ -52,6 +53,9 @@ const NO_TOKENS: Tokens = { input: 0, output: 0, cached: 0, thought: 0 };
 /** Only a missing session at open (before any prompt) permits a cold retry. */
 export class MissingSession extends Error {}
 
+const canReadHistory = (tools: readonly BridgedTool[]) =>
+	tools.length > 0 && !tools.some((t) => t.name === HISTORY.name);
+
 type Selection = "model" | "thought_level";
 
 function confirmSelection(options: unknown, category: Selection, value: string): void {
@@ -76,6 +80,7 @@ export class AntigravitySession {
 	#id = "";
 	#options: unknown;
 	#offered = "";
+	#paged = 0;
 	#events: TurnEvent[] = [];
 	/** The calls Pi was told of. */
 	readonly #handed = new Set<string>();
@@ -126,6 +131,7 @@ export class AntigravitySession {
 
 	restore(pointer: { sessionId: string; last: Checkpoint }): void {
 		this.#id = pointer.sessionId;
+		this.#paged = pointer.last.paged ?? 0;
 		this.#boundary = { kind: "idle", last: pointer.last };
 	}
 
@@ -140,15 +146,39 @@ export class AntigravitySession {
 	}
 
 	/** Starts a turn with the selected Pi messages. */
-	async start(messages: readonly Message[], settings: TurnSettings): Promise<void> {
+	async start(
+		messages: readonly Message[],
+		settings: TurnSettings,
+		full: readonly Message[] = messages,
+	): Promise<void> {
 		clearTimeout(this.#timer);
 		this.#events = [];
 		this.#counted = NO_TOKENS;
 		this.#refused = false;
 		const offered = JSON.stringify(settings.tools);
 		const opening = !this.#agy || offered !== this.#offered;
-		const prompt = promptFor(messages, opening);
-		if (opening) await this.#open(settings, offered);
+		const canPage = canReadHistory(settings.tools);
+		let archive: History | undefined;
+		let paged = this.#paged;
+		if (opening && paged) {
+			if (!canPage)
+				throw new Error(
+					"This session needs its read-only history tool. Compact it before continuing without tools.",
+				);
+			archive = replayHistory(full.slice(0, this.last?.size ?? 0), paged);
+		}
+		const prompt = promptFor(
+			messages,
+			opening,
+			canPage && !this.#id
+				? (pages, count) => {
+						archive = pages;
+						paged = count;
+					}
+				: undefined,
+		);
+		if (opening) await this.#open(settings, offered, archive);
+		this.#paged = paged;
 		await this.#choose("model", settings.model);
 		// Models without a thinking control need no switch for off. Any explicit reasoning level must match.
 		const { level } = settings;
@@ -182,6 +212,12 @@ export class AntigravitySession {
 		// The CLI still has its original declarations. Narrow that set now; additions and
 		// replacements require a new process on the next prompt. Check already queued calls too.
 		if (this.#offered !== JSON.stringify(settings.tools)) {
+			if (bridge.archive && !canReadHistory(settings.tools)) {
+				bridge.archive = undefined;
+				throw new Error(
+					"Pi withdrew the history reader during a tool call. Stopped before continuing; check completed work.",
+				);
+			}
 			const current = new Set(settings.tools.map((tool) => JSON.stringify(tool)));
 			bridge.tools = bridge.tools.filter((tool) => current.has(JSON.stringify(tool)));
 			this.#offered = "";
@@ -216,10 +252,15 @@ export class AntigravitySession {
 		return calls;
 	}
 
+	/** Persist only how many earlier messages to re-index after a verified resume, never the contents. */
+	checkpoint(last: Checkpoint): Checkpoint {
+		return this.#paged ? { ...last, paged: this.#paged } : last;
+	}
+
 	/** Keeps the session for a next request, for a while. */
 	rest(last: Checkpoint | undefined, kind: "idle" | "tools"): void {
 		clearTimeout(this.#timer);
-		this.#boundary = last && { kind, last };
+		this.#boundary = last && { kind, last: this.checkpoint(last) };
 		const open = kind === "tools";
 		// Resumed by its id when `agy` ended while idle; an open call can't outlive it.
 		this.#timer = setTimeout(
@@ -264,10 +305,11 @@ export class AntigravitySession {
 	}
 
 	/** `agy` running with this session open and these tools: started, or resumed when it ended or the tools changed. */
-	async #open({ tools, system }: TurnSettings, offered: string): Promise<void> {
+	async #open({ tools, system }: TurnSettings, offered: string, archive: History | undefined): Promise<void> {
 		this.#stop();
 		const bridge = new ToolBridge((call) => this.#tell({ kind: "call", call }), this.#launch.waitSeconds * 1000);
 		bridge.tools = tools;
+		bridge.archive = archive;
 		this.#bridge = bridge;
 		const commands = Promise.withResolvers<unknown>();
 		const agy: AcpProcess = new AcpProcess(
@@ -397,7 +439,10 @@ export class AntigravitySession {
 				: asText(name).startsWith(`mcp_${SERVER}_`)
 					? asText(name).slice(`mcp_${SERVER}_`.length)
 					: undefined;
-		const ours = tool === WAIT_TOOL || this.#bridge?.tools.some((one) => one.name === tool) === true;
+		const ours =
+			tool === WAIT_TOOL ||
+			(tool === HISTORY.name && !!this.#bridge?.archive) ||
+			this.#bridge?.tools.some((one) => one.name === tool) === true;
 		if (!ours) this.#refused = true;
 		const wanted = ours ? "allow_once" : "reject_once";
 		const option = asList(request.options).find(({ kind }) => kind === wanted);

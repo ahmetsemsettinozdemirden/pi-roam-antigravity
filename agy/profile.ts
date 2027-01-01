@@ -39,7 +39,7 @@ export function installAgent(folder: string, tools: Snapshot["nativeTools"]): vo
 }
 
 export const PROFILE_HELP =
-	"Check the installed agy version (tested on 1.6.6). The provider requires the Pi-managed agent.";
+	"Check the installed agy version (tested on 1.6.7). The provider requires the Pi-managed agent.";
 
 export function checkCapabilities(info: Json): void {
 	const caps = asRecord(info.agentCapabilities);

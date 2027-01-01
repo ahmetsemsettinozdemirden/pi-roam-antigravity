@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.9.3-pi.1] — Local Pi build
+
+- Keep the model catalog available between sessions.
+- Page large replays through a read-only, session-scoped history lookup. Preserve new instructions and check attachment sizes.
+
 ## [0.9.3] — Prompt and tool handoffs
 
 - Preserve a matched idle checkpoint when preparation fails before prompt submission. Never reuse it

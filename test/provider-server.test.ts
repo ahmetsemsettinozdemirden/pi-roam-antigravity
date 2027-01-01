@@ -50,6 +50,19 @@ afterEach(async () => {
 	}
 });
 
+it("keeps the discovered models ready when a new reader opens after the picker goes away", async () => {
+	await start();
+	const person = await owner(k, context);
+	await k.holding(person, k.pi, id(), async (ref, ctx) => {
+		await until(ref.dashboard!, (d) => d.health === "ready", within("discovery", ctx));
+	});
+	await new Promise((resolve) => setTimeout(resolve, 100));
+	await k.holding(person, k.pi, id(), async (ref) => {
+		assert.equal(ref.info.value.status, "signedIn");
+		assert.equal(ref.dashboard!.value.health, "ready");
+	});
+});
+
 it("imports both files once, guards writes by owner and revision, re-derives both windows and keeps stale rows", async () => {
 	writeFileSync(
 		join(folder, "config.json"),
